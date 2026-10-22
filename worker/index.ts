@@ -5,7 +5,7 @@ import { daxinganlingDays, initialDays as importedInitialDays, tibetDays } from 
 import { inputTipsToPois, rankAmapPois } from "./amap-search";
 import { extractHighwayPath, rankRouteServiceAreas, sampleRouteSearchPoints } from "./service-areas";
 
-interface Env {
+export interface Env {
   ASSETS: Fetcher;
   AMAP_JS_KEY?: string;
   AMAP_SECURITY_CODE?: string;
@@ -1030,7 +1030,8 @@ const worker = {
       if (!token) {
         const links = await readShareIndex(env);
         const visibleLinks = links.filter((link) => !link.revoked);
-        return Response.json({ ok: true, links: accountMode && currentUser ? visibleLinks.filter((link) => link.ownerId === currentUser.id) : visibleLinks }, { headers: { "Cache-Control": "no-store" } });
+        const ownerId = currentUser?.id;
+        return Response.json({ ok: true, links: accountMode && ownerId ? visibleLinks.filter((link) => link.ownerId === ownerId) : visibleLinks }, { headers: { "Cache-Control": "no-store" } });
       }
       const resolvedToken = await resolveShareReference(env, token);
       if (!resolvedToken) return Response.json({ ok: false, error: "share_not_found" }, { status: 404, headers: { "Cache-Control": "no-store" } });

@@ -8,6 +8,7 @@ import { daxinganlingDays, initialDays as importedDays, tibetDays } from "./road
 import { resolveHydratedRoadbooks, resolveSuccessfulSaveDuringBaselineMigration, resolveUseCloudAfterBaselineMigration } from "./merge-roadbooks";
 import { combineRoutePaths, hasDrawableRoutePath, normalizeRoutePath } from "./route-path";
 import { normalizedStayMinutes } from "./stay-time";
+import { collectPrintLegs, preparePrintMetrics, readPrintMetrics, type PrintMetric } from "./print-metrics";
 
 type StopKind = "出发" | "途经" | "住宿" | "景点";
 
@@ -41,6 +42,7 @@ type Roadbook = {
   startDate?: string;
   days: DayPlan[];
 };
+type PrintPayload = { roadbook: Roadbook; metrics: Record<string, PrintMetric> };
 
 type SharedLegMetric = { distance?: number; duration?: number; tolls?: number };
 type SharedSnapshot = {
@@ -381,7 +383,7 @@ function expectedShareLegCount(roadbook: Roadbook) {
   return roadbook.days.reduce((count, day) => count + Math.max(day.stops.length - 1, 0), 0);
 }
 
-function hasDetailedSharePath(path: Array<[number, number]> | undefined, stops: Stop[]) {
+function hasDetailedSharePath(path: Array<[number, number]> | undefined, stops: Stop[]): path is Array<[number, number]> {
   // 地点数量相同的路径是早期分享快照的直连兜底；旧版本还会把
   // 整天的长路线截断在前 500 个点。两者都等待后台补齐后再绘制。
   const destination = stops.at(-1);
@@ -804,7 +806,7 @@ function shareHasIndependentSource(link: ShareLink, links: ShareLink[], editable
 }
 
 async function fetchShareSnapshot(link: ShareLink) {
-  if (link.token && (link.storage === "cloud" || isCloudShareToken(link.token))) {
+  if (link.token && (link.storage === "cloud" || isCloudShareReference(link.token))) {
     const response = await fetch(`/api/shares?token=${encodeURIComponent(link.token)}`, { headers: { Accept: "application/json" }, cache: "no-store" });
     if (!response.ok) return null;
     const payload = await response.json() as { snapshot?: SharedSnapshot };
@@ -1055,7 +1057,10 @@ export default function Home() {
   const [settings, setSettings] = useState({ jsKey: "", securityCode: "", webKey: "" });
   const [editorWidth, setEditorWidth] = useState(DEFAULT_EDITOR_WIDTH);
   const [isResizing, setIsResizing] = useState(false);
-  const [printPayload, setPrintPayload] = useState<{ roadbook: Roadbook; routeCache: RouteCache } | null>(null);
+  const [printPayload, setPrintPayload] = useState<PrintPayload | null>(null);
+  const [printProgress, setPrintProgress] = useState<{ completed: number; total: number } | null>(null);
+  const preparingPrintRef = useRef(false);
+  const printPayloadRef = useRef<PrintPayload | null>(null);
   const workspaceRef = useRef<HTMLDivElement>(null);
   const mapContainer = useRef<HTMLDivElement>(null);
   const mapRef = useRef<AMapMap | null>(null);
@@ -1446,16 +1451,33 @@ export default function Home() {
 
   useEffect(() => {
     const handleBeforePrint = () => {
-      flushSync(() => setPrintPayload({ roadbook: activeRoadbook, routeCache: routeCacheRef.current }));
+      const payload = printPayloadRef.current ?? {
+        roadbook: activeRoadbook,
+        metrics: readPrintMetrics(collectPrintLegs(activeRoadbook, legCacheKey), routeCacheRef.current.legs, sharedSnapshot?.legs),
+      };
+      flushSync(() => setPrintPayload(payload));
     };
-    const handleAfterPrint = () => setPrintPayload(null);
+    const handleAfterPrint = () => {
+      printPayloadRef.current = null;
+      setPrintPayload(null);
+    };
+    const handlePrintShortcut = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "p") {
+        event.preventDefault();
+        void exportPdf();
+      }
+    };
     window.addEventListener("beforeprint", handleBeforePrint);
     window.addEventListener("afterprint", handleAfterPrint);
+    window.addEventListener("keydown", handlePrintShortcut);
     return () => {
       window.removeEventListener("beforeprint", handleBeforePrint);
       window.removeEventListener("afterprint", handleAfterPrint);
+      window.removeEventListener("keydown", handlePrintShortcut);
     };
-  }, [activeRoadbook]);
+  // 快捷键始终使用当前路书与分享快照；缓存和准备状态通过 ref 读取。
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeRoadbook, sharedSnapshot, storageStatus]);
 
   useEffect(() => {
     const handlePageHide = () => {
@@ -2430,9 +2452,62 @@ export default function Home() {
     void commitRoadbooks(next, "路书副本已创建并保存到云端");
   }
 
-  function exportPdf() {
-    flushSync(() => setPrintPayload({ roadbook: activeRoadbook, routeCache: routeCacheRef.current }));
-    window.requestAnimationFrame(() => window.print());
+  async function exportPdf() {
+    if (preparingPrintRef.current || storageStatus === "loading") return;
+    preparingPrintRef.current = true;
+    setPrintProgress({ completed: 0, total: 0 });
+    const roadbook = activeRoadbook;
+    const cache = routeCacheRef.current;
+    const scope = storageScopeRef.current;
+    try {
+      const prepared = await preparePrintMetrics({
+        legs: collectPrintLegs(roadbook, legCacheKey),
+        cachedLegs: cache.legs,
+        sharedLegs: sharedSnapshot?.legs,
+        isFresh: isFreshCachedLeg,
+        concurrency: ROUTE_REQUEST_CONCURRENCY,
+        onProgress: (completed, total) => setPrintProgress({ completed, total }),
+        requestLeg: async ({ from, to, key }) => {
+          if (isRoutePlaceholder(from) || isRoutePlaceholder(to)) return null;
+          const metric = await requestRouteLeg(from, to, key, pendingLegsRef.current);
+          if (metric) {
+            const existing = cache.legs[key];
+            // 打印只请求指标，保留同时完成的地图请求已写入的有效轨迹。
+            cache.legs[key] = { ...metric, path: isFreshCachedLeg(existing, Date.now(), true) ? existing.path : metric.path };
+            delete cache.errors[key];
+          } else {
+            cache.errors[key] = Date.now() + ROUTE_FAILURE_RETRY_TTL;
+          }
+          return metric;
+        },
+      });
+      // 切换账号时放弃旧账号的打印准备结果。
+      if (scope !== storageScopeRef.current || cache !== routeCacheRef.current) return;
+      if (!sharedSnapshot) {
+        saveRouteCache(cache, scope);
+        setRouteCacheLegs({ ...cache.legs });
+        setRouteCacheVersion((version) => version + 1);
+        setSelectedRouteCacheVersion((version) => version + 1);
+      }
+      if (prepared.missingCount) {
+        flash(sharedSnapshot
+          ? `分享内容缺少 ${prepared.missingCount} 个路段的距离或时间，请更新分享后再导出`
+          : `还有 ${prepared.missingCount} 个路段未能计算，请检查地图配置或网络后重试导出`);
+        return;
+      }
+      const payload = { roadbook, metrics: prepared.metrics };
+      printPayloadRef.current = payload;
+      flushSync(() => setPrintPayload(payload));
+      await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+      window.print();
+    } catch {
+      printPayloadRef.current = null;
+      setPrintPayload(null);
+      flash("打印准备失败，请稍后重试导出");
+    } finally {
+      preparingPrintRef.current = false;
+      setPrintProgress(null);
+    }
   }
 
   function buildSharePaths(roadbook: Roadbook) {
@@ -2801,7 +2876,7 @@ export default function Home() {
               <div className="title-row"><input readOnly={readOnly} aria-label="编辑当天标题" value={selectedDay.title} onChange={(event) => updateSelectedDay((day) => ({ ...day, title: event.target.value }))} />{!readOnly && <span className="edit-hint">↗</span>}</div>
               <input className="subtitle-input" readOnly={readOnly} aria-label="编辑当天副标题" value={selectedDay.subtitle} onChange={(event) => updateSelectedDay((day) => ({ ...day, subtitle: event.target.value }))} />
             </div>
-            <div className="editor-actions">{!readOnly && <button className="ghost-button" type="button" onClick={() => openPlaceSearch()}>＋ 添加地点</button>}{!readOnly && <button className="ghost-button" type="button" onClick={() => setShowCopyRoadbook(true)}>⧉ 复制当前路书</button>}<button className="export-button" type="button" onClick={exportPdf}>↗ 导出 PDF</button>{!readOnly && <button className="share-button" type="button" disabled={isPreparingShare} onClick={() => void shareRoadbook()}>{isPreparingShare ? "正在补齐全程路线…" : "↗ 分享路书"}</button>}{readOnly && <button className="share-button" type="button" onClick={() => void shareRoadbook()}>↗ 复制分享链接</button>}{!readOnly && <button className="primary-button" type="button" onClick={saveTrip}>保存路书 <span>⌘ S</span></button>}<a className="mobile-navigation-button" href={amapNavigationUrl(selectedDay.stops)} onClick={(event) => navigateWithAmapApp(event, selectedDay.stops)} target="_blank" rel="noreferrer">↗ 高德导航</a></div>
+            <div className="editor-actions">{!readOnly && <button className="ghost-button" type="button" onClick={() => openPlaceSearch()}>＋ 添加地点</button>}{!readOnly && <button className="ghost-button" type="button" onClick={() => setShowCopyRoadbook(true)}>⧉ 复制当前路书</button>}<button className="export-button" type="button" disabled={printProgress !== null || storageStatus === "loading"} aria-busy={printProgress !== null} onClick={() => void exportPdf()}>{printProgress ? `正在准备打印${printProgress.total ? ` ${printProgress.completed}/${printProgress.total}` : ""}…` : "↗ 导出 PDF"}</button>{!readOnly && <button className="share-button" type="button" disabled={isPreparingShare} onClick={() => void shareRoadbook()}>{isPreparingShare ? "正在补齐全程路线…" : "↗ 分享路书"}</button>}{readOnly && <button className="share-button" type="button" onClick={() => void shareRoadbook()}>↗ 复制分享链接</button>}{!readOnly && <button className="primary-button" type="button" onClick={saveTrip}>保存路书 <span>⌘ S</span></button>}<a className="mobile-navigation-button" href={amapNavigationUrl(selectedDay.stops)} onClick={(event) => navigateWithAmapApp(event, selectedDay.stops)} target="_blank" rel="noreferrer">↗ 高德导航</a></div>
           </div>
 
           <div className="stats-strip"><div className="date-stat"><span className="stat-label">当日日期</span><input className="departure-date" readOnly={readOnly} disabled={readOnly} type="date" value={selectedDayDateValue} aria-label="修改当日日期" onInput={(event) => updateSelectedDayDate(event.currentTarget.value)} /></div><div><span className="stat-label">总里程</span><strong>{routeDistance}</strong></div><div><span className="stat-label">预计驾驶</span><strong>{routeDuration}</strong></div><div><span className="stat-label">游玩停留</span><strong>{dayStaySeconds ? formatDuration(dayStaySeconds) : "未安排"}</strong></div><div><span className="stat-label">预计结束</span><strong>{dayEndTime || "待规划"}</strong></div><div><span className="stat-label">当日高速费</span><strong>{routeSummary ? formatTolls(routeSummary.tolls) : readOnly ? "未记录" : selectedDayHasRouteError ? "正在重试…" : amapLoaded ? "计算中…" : "待获取"}</strong></div><div className="cumulative-toll-stat"><span className="stat-label">截至当前累计高速费</span><button className="cumulative-toll-button" type="button" onClick={() => setShowCumulativeTolls(true)} aria-haspopup="dialog">{cumulativeTollsComplete ? `${formatTolls(cumulativeTollsAmount)} · 查看` : readOnly ? "未记录 · 查看" : selectedDayHasRouteError ? "正在重试… · 查看" : amapLoaded ? "计算中…" : "点击计算"}</button></div><div className="cumulative-distance-stat"><span className="stat-label">截至当前累计总里程</span><strong>{cumulativeDistanceSummary.complete ? formatKilometers(cumulativeDistanceSummary.distance) : readOnly ? "未完整记录" : selectedDayHasRouteError ? "正在重试…" : amapLoaded ? "计算中…" : "待连接高德"}</strong></div></div>
@@ -2882,7 +2957,7 @@ export default function Home() {
         </section>
       </div>
 
-      {printPayload && <PrintRoadbook roadbook={printPayload.roadbook} routeCache={printPayload.routeCache} />}
+      {printPayload && <PrintRoadbook roadbook={printPayload.roadbook} legMetrics={printPayload.metrics} />}
 
       {showLibrary && <RoadbookLibraryModal roadbooks={roadbooks} activeRoadbookId={activeRoadbookId} onClose={() => setShowLibrary(false)} onSelect={openRoadbook} onCreate={createRoadbook} onDelete={deleteRoadbook} />}
       {showCopyRoadbook && <CopyRoadbookModal sourceTitle={activeRoadbook.title} onClose={() => setShowCopyRoadbook(false)} onSave={copyRoadbook} />}
@@ -2899,12 +2974,12 @@ export default function Home() {
   );
 }
 
-function PrintRoadbook({ roadbook, routeCache }: { roadbook: Roadbook; routeCache: RouteCache }) {
+function PrintRoadbook({ roadbook, legMetrics }: { roadbook: Roadbook; legMetrics: Record<string, PrintMetric> }) {
   const totalStops = roadbook.days.reduce((sum, day) => sum + day.stops.length, 0);
   return <div className="print-only roadbook-print">
     <div className="print-cover"><div className="print-mark">路</div><div className="eyebrow">ROAM NOTE / ROADBOOK</div><h1>{roadbook.title}</h1><p>{roadbook.description}</p><div className="print-summary">{roadbook.region} · {roadbook.days.length} 天 · {totalStops} 个地点</div></div>
     {roadbook.days.map((day, dayIndex) => {
-      const metrics = day.stops.slice(0, -1).map((stop, stopIndex) => routeCache.legs[legCacheKey(stop, day.stops[stopIndex + 1])]);
+      const metrics = day.stops.slice(0, -1).map((stop, stopIndex) => legMetrics[legCacheKey(stop, day.stops[stopIndex + 1])]);
       const totalDistance = metrics.reduce((sum, metric) => sum + (metric?.distance ?? 0), 0);
       const totalDuration = metrics.reduce((sum, metric) => sum + (metric?.duration ?? 0), 0);
       const staySeconds = day.stops.reduce((sum, stop) => sum + stopStayMinutes(stop) * 60, 0);
