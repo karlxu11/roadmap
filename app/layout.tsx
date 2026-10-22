@@ -12,7 +12,14 @@ export async function generateMetadata(): Promise<Metadata> {
     metadataBase: new URL(origin),
     title: "路书 · ROAM NOTE",
     description: "把每一天，排成一条好走的路。一个清晰易用的多日自驾行程工作台。",
-    icons: { icon: "/favicon.svg", shortcut: "/favicon.svg" },
+    icons: {
+      icon: [
+        { url: "/favicon.ico?v=roam-note-1", sizes: "16x16 32x32 48x48", type: "image/x-icon" },
+        { url: "/favicon.svg?v=roam-note-1", sizes: "any", type: "image/svg+xml" },
+      ],
+      shortcut: "/favicon.ico?v=roam-note-1",
+      apple: [{ url: "/apple-touch-icon.png?v=roam-note-1", sizes: "180x180", type: "image/png" }],
+    },
     openGraph: {
       title: "路书 · ROAM NOTE",
       description: "把每一天，排成一条好走的路。",

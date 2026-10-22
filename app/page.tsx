@@ -2795,14 +2795,14 @@ export default function Home() {
   const routeConnectionLabel = readOnly ? (mapReady ? "高德地图已接入" : "正在加载高德地图") : mapReady ? "高德路线已接入" : "示例路线预览";
 
   if (shareLoadError) {
-    return <main className="share-error-page"><div className="share-error-card"><div className="brand-mark" aria-hidden="true">路</div><div className="eyebrow">SHARE LINK UNAVAILABLE</div><h1>分享链接无效</h1><p>链接可能被截短、已过期，或已经被创建者撤销。请向分享者重新获取完整链接。</p><Link className="primary-button" href="/">返回首页 <span>→</span></Link></div></main>;
+    return <main className="share-error-page"><div className="share-error-card"><img className="brand-mark" src="/favicon.svg?v=roam-note-1" width={38} height={38} alt="" aria-hidden="true" /><div className="eyebrow">SHARE LINK UNAVAILABLE</div><h1>分享链接无效</h1><p>链接可能被截短、已过期，或已经被创建者撤销。请向分享者重新获取完整链接。</p><Link className="primary-button" href="/">返回首页 <span>→</span></Link></div></main>;
   }
 
   return (
     <main className={`app-shell ${isResizing ? "is-resizing" : ""} ${readOnly ? "read-only-view" : ""} ${isShareOverview ? "share-overview-view" : ""} ${showBaselineMigration ? "has-migration-banner" : ""}`}>
       <header className="topbar">
         <div className="brand-lockup">
-          <div className="brand-mark" aria-hidden="true">路</div>
+          <img className="brand-mark" src="/favicon.svg?v=roam-note-1" width={38} height={38} alt="" aria-hidden="true" />
           <div>
             <div className="brand-name">路书 <span>ROAM NOTE</span></div>
             <div className="brand-tagline">把路上的每一个想法，排成一段好走的旅程</div>
@@ -2977,7 +2977,7 @@ export default function Home() {
 function PrintRoadbook({ roadbook, legMetrics }: { roadbook: Roadbook; legMetrics: Record<string, PrintMetric> }) {
   const totalStops = roadbook.days.reduce((sum, day) => sum + day.stops.length, 0);
   return <div className="print-only roadbook-print">
-    <div className="print-cover"><div className="print-mark">路</div><div className="eyebrow">ROAM NOTE / ROADBOOK</div><h1>{roadbook.title}</h1><p>{roadbook.description}</p><div className="print-summary">{roadbook.region} · {roadbook.days.length} 天 · {totalStops} 个地点</div></div>
+    <div className="print-cover"><img className="print-mark" src="/favicon.svg?v=roam-note-1" width={42} height={42} alt="路书" /><div className="eyebrow">ROAM NOTE / ROADBOOK</div><h1>{roadbook.title}</h1><p>{roadbook.description}</p><div className="print-summary">{roadbook.region} · {roadbook.days.length} 天 · {totalStops} 个地点</div></div>
     {roadbook.days.map((day, dayIndex) => {
       const metrics = day.stops.slice(0, -1).map((stop, stopIndex) => legMetrics[legCacheKey(stop, day.stops[stopIndex + 1])]);
       const totalDistance = metrics.reduce((sum, metric) => sum + (metric?.distance ?? 0), 0);
