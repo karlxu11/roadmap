@@ -1,4 +1,4 @@
-import { fillMissingShareRoutes, hasDetailedSharePath, isNavigableShareStop, shareRouteCoverage } from "../app/share-routes.ts";
+import { fillMissingShareRoutes, hasCompletePrivateRoadbookMap, hasDetailedSharePath, isNavigableShareStop } from "../app/share-routes.ts";
 
 type Book = { id: string; days: unknown[] };
 type MapData = { roadbook: Book; legs: object; paths?: object };
@@ -92,8 +92,7 @@ export async function readPrivateRoadbookMap(kv: KVNamespace, ownerId: string, b
     map = fillMissingShareRoutes(map, stored);
     if (name !== prefix && JSON.stringify(stored.roadbook) === layout &&
       Object.keys(stored.paths ?? {}).every(key => Object.hasOwn(map.paths ?? {}, key))) sameLayoutKeys.push(name);
-    const { missingLegs, missingTolls, missingPaths } = shareRouteCoverage(map);
-    if (!(missingLegs || missingTolls || missingPaths)) break;
+    if (hasCompletePrivateRoadbookMap(map)) break;
   }
   return { map, prefix, layoutHash, sameLayoutKeys };
 }

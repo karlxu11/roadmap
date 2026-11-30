@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { readPrivateRoadbookMap } from "./private-roadbook-map.ts";
 import { changeShareAccess, claimShareAlias, lookupShareAlias } from "./share-registry.ts";
-import { fillMissingShareRoutes, shareRouteCoverage } from "../app/share-routes.ts";
+import { fillMissingShareRoutes, hasCompletePrivateRoadbookMap, shareRouteCoverage } from "../app/share-routes.ts";
 
 // Only publication and explicit renewal create public access. A normal save
 // writes content for the lifetime it observed; it cannot restore a revoked URL.
@@ -316,18 +316,14 @@ async function listLinks(kv: KVNamespace, ownerId: string | undefined, params: U
 
 export async function readArchivedRoadbookMap(kv: KVNamespace, ownerId: string, roadbook: Snapshot["roadbook"], current?: Pick<Snapshot, "legs" | "paths">) {
   let map = { roadbook, legs: current?.legs ?? {}, paths: current?.paths ?? {} };
-  const incomplete = () => {
-    const { missingLegs, missingPaths, missingTolls } = shareRouteCoverage(map);
-    return missingLegs || missingPaths || missingTolls;
-  };
-  if (roadbook.id && Array.isArray(roadbook.days) && incomplete()) {
+  if (roadbook.id && Array.isArray(roadbook.days) && !hasCompletePrivateRoadbookMap(map)) {
     try {
       if (!current) {
         const saved = await readPrivateRoadbookMap(kv, ownerId, { id: roadbook.id, days: roadbook.days });
         map = fillMissingShareRoutes(map, saved.map);
       }
     } catch { /* Existing shares can still supply the map if its private copy is unavailable. */ }
-    if (!incomplete()) return { legs: map.legs, paths: map.paths };
+    if (hasCompletePrivateRoadbookMap(map)) return { legs: map.legs, paths: map.paths };
     try {
       const { links, legacyTokens } = await shareDirectory(kv, ownerId, false);
       const candidates = [...links.values()]
@@ -348,7 +344,7 @@ export async function readArchivedRoadbookMap(kv: KVNamespace, ownerId: string, 
         }
         if (!isSnapshot(donor) || donor.roadbook.id !== link.roadbookId) continue;
         map = fillMissingShareRoutes(map, donor);
-        if (!incomplete()) break;
+        if (hasCompletePrivateRoadbookMap(map)) break;
       }
     } catch {
       // A temporarily unavailable optional archive should not hide the

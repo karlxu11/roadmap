@@ -1,5 +1,5 @@
 import { legCacheKey, planShareRoutes, routeCacheKey, sampleRoutePath } from "./prepare-share-routes.ts";
-import { hasDetailedSharePath, isNavigableShareStop, shareRouteCoverage } from "./share-routes.ts";
+import { hasCompletePrivateRoadbookMap, hasDetailedSharePath, isNavigableShareStop } from "./share-routes.ts";
 import type { RoutePathPoint } from "./route-path.ts";
 
 type Stop = { id: string; lng: number; lat: number };
@@ -46,12 +46,12 @@ export function planAdminMap(snapshot: RepairSnapshot, results = new Map<string,
     const joined = sampleRoutePath(joinRecordedSegments(segments));
     if (hasDetailedSharePath(joined, stops)) dayPaths[dayKey] = joined;
   }
-  return planShareRoutes(snapshot.roadbook.days, snapshot, key => results.get(key), dayPaths, joinRecordedSegments);
+  return planShareRoutes(snapshot.roadbook.days, snapshot, key => results.get(key), dayPaths,
+    { joinPaths: joinRecordedSegments, includePathsForPartialDays: true });
 }
 
 export function needsAdminMap(snapshot: RepairSnapshot) {
-  const { missingLegs, missingTolls, missingPaths } = shareRouteCoverage(snapshot);
-  return Boolean(missingLegs || missingTolls || missingPaths);
+  return !hasCompletePrivateRoadbookMap(snapshot);
 }
 
 export async function repairAdminMap(snapshot: RepairSnapshot, signal: AbortSignal, options: {

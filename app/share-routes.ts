@@ -76,7 +76,7 @@ function metric(value: unknown): Metric {
   };
 }
 
-export function shareRouteCoverage(snapshot: SnapshotMap) {
+function routeCoverage(snapshot: SnapshotMap, allowSeparateLegPaths: boolean) {
   const { days, legs, destinations } = itinerary(snapshot);
   const metrics = record(snapshot.legs);
   const paths = record(snapshot.paths);
@@ -86,8 +86,24 @@ export function shareRouteCoverage(snapshot: SnapshotMap) {
     if (saved.distance === undefined || saved.duration === undefined) missingLegs++;
     if (saved.tolls === undefined) missingTolls++;
   }
-  const missingPaths = days.filter((day) => !hasDetailedSharePath(paths?.[day.key], day.stops)).length;
+  const missingDays = days.filter((day) => !hasDetailedSharePath(paths?.[day.key], day.stops));
+  let missingPaths = missingDays.length;
+  if (allowSeparateLegPaths) {
+    const withoutDayPath = new Set(missingDays.map(day => day.key));
+    missingPaths = legs.filter(leg => (!leg.dayKey || withoutDayPath.has(leg.dayKey))
+      && !hasDetailedSharePath(paths?.[leg.key], leg.stops)).length;
+  }
   return { missingLegs, missingPaths, missingTolls };
+}
+
+export function shareRouteCoverage(snapshot: SnapshotMap) {
+  return routeCoverage(snapshot, false);
+}
+
+// The private reader can render every segment independently across real road gaps.
+export function hasCompletePrivateRoadbookMap(snapshot: SnapshotMap) {
+  const { missingLegs, missingTolls, missingPaths } = routeCoverage(snapshot, true);
+  return !missingLegs && !missingTolls && !missingPaths;
 }
 
 // The itinerary and existing recorded values always come from the target.

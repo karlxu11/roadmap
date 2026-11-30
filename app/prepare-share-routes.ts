@@ -68,7 +68,10 @@ function usable(value: number | undefined | null): value is number {
 // is keyed by coordinates, so an edited destination cannot reuse its old leg.
 export function planShareRoutes<T extends RouteStop>(
   days: { stops: T[] }[], recorded: SnapshotRoutes, readLeg: (key: string) => CachedRoute | undefined,
-  cachedPaths: Record<string, RoutePathPoint[]>, joinPaths = combineRoutePaths,
+  cachedPaths: Record<string, RoutePathPoint[]>,
+  { joinPaths = combineRoutePaths, includePathsForPartialDays = false }: {
+    joinPaths?: typeof combineRoutePaths; includePathsForPartialDays?: boolean;
+  } = {},
 ) {
   const snapshot = { ...recorded, roadbook: { days } };
   const reusable = Object.keys(recorded.legs).length ? fillMissingShareRoutes(snapshot, snapshot) : recorded;
@@ -106,7 +109,7 @@ export function planShareRoutes<T extends RouteStop>(
       if (usable(distance) || usable(duration) || usable(tolls)) {
         legs[from.id] = { ...prior, distance, duration, tolls: usable(tolls) ? tolls : undefined };
       }
-      const includePath = navigableDay && !hasDayPath && !path;
+      const includePath = (navigableDay || includePathsForPartialDays) && !hasDayPath && !path;
       // null records a provider response that explicitly had no toll data.
       if (includePath || !usable(distance) || !usable(duration) || (!usable(tolls) && cached?.tolls !== null)) {
         requests.set(key, { from, to, key, includePath: includePath || !!requests.get(key)?.includePath });
