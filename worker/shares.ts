@@ -313,6 +313,39 @@ async function listLinks(kv: KVNamespace, ownerId: string | undefined, params: U
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
+export async function readArchivedRoadbookMap(kv: KVNamespace, ownerId: string, roadbook: Snapshot["roadbook"]) {
+  let map = { roadbook, legs: {}, paths: {} };
+  const incomplete = () => {
+    const { missingLegs, missingPaths, missingTolls } = shareRouteCoverage(map);
+    return missingLegs || missingPaths || missingTolls;
+  };
+  if (roadbook.id && Array.isArray(roadbook.days) && incomplete()) {
+    try {
+      const { links, legacyTokens } = await shareDirectory(kv, ownerId, false);
+      const candidates = [...links.values()]
+        .filter((link) => scope(link) === ownerId && link.roadbookId === roadbook.id)
+        .sort((a, b) => (b.renewal?.at ?? Date.parse(b.createdAt)) - (a.renewal?.at ?? Date.parse(a.createdAt)));
+      // Snapshots can be large. Read the latest first and bound archive reads
+      // when the current itinerary diverges from every saved version.
+      for (const link of candidates.slice(0, 4)) {
+        let donor = await kv.get<Snapshot>(keyFor(link), "json");
+        // Pre-retention publications stored the entire snapshot in ACCESS.
+        // Only an explicitly indexed token belonging to this owner may donate.
+        if (donor === null && !link.renewal && legacyTokens.has(link.token)) {
+          donor = await kv.get<Snapshot>(ACCESS + link.token, "json");
+        }
+        if (!isSnapshot(donor) || donor.roadbook.id !== roadbook.id) continue;
+        map = fillMissingShareRoutes(map, donor);
+        if (!incomplete()) break;
+      }
+    } catch {
+      // A temporarily unavailable optional archive should not hide the
+      // owner's current itinerary or matching routes already read.
+    }
+  }
+  return { legs: map.legs, paths: map.paths };
+}
+
 async function removeSupersededSnapshots(kv: KVNamespace, link: ContentRef, known: ContentRef[], keep?: string) {
   const prefix = contentPrefix(link);
   const keys = new Set([prefix, ...known.map(keyFor)]);

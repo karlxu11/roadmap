@@ -18,6 +18,28 @@ export function routeCacheKey(stops: RouteStop[]) {
   return stops.map((stop) => `${stop.lng.toFixed(6)},${stop.lat.toFixed(6)}`).join("|");
 }
 
+export function recordedDayPaths(stops: RouteStop[], paths: SnapshotRoutes["paths"]) {
+  if (!paths || stops.length < 2) return [];
+  const dayPath = paths[routeCacheKey(stops)];
+  if (hasDetailedSharePath(dayPath, stops)) return [dayPath];
+  return stops.slice(1).flatMap((stop, index) => {
+    const pair = [stops[index], stop];
+    const path = paths[routeCacheKey(pair)];
+    return hasDetailedSharePath(path, pair) ? [path] : [];
+  });
+}
+
+export function totalRecordedMetric(legs: (MapMetric | undefined)[], key: keyof MapMetric) {
+  if (!legs.length) return undefined;
+  let total = 0;
+  for (const leg of legs) {
+    const value = leg?.[key];
+    if (!usable(value)) return undefined;
+    total += value;
+  }
+  return total;
+}
+
 export function legCacheKey(from: RouteStop, to: RouteStop) {
   return `${from.lng.toFixed(6)},${from.lat.toFixed(6)}>${to.lng.toFixed(6)},${to.lat.toFixed(6)}|policy:0`;
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { legCacheKey, mergeCachedLeg, planShareRoutes, routeCacheKey } from "../app/prepare-share-routes.ts";
+import { legCacheKey, mergeCachedLeg, planShareRoutes, recordedDayPaths, routeCacheKey, totalRecordedMetric } from "../app/prepare-share-routes.ts";
 import { fillMissingShareRoutes, shareRouteCoverage } from "../app/share-routes.ts";
 
 const a = { id: "a", lng: 114, lat: 22 };
@@ -10,6 +10,23 @@ const days = [{ stops: [a, b, c] }];
 const dayKey = routeCacheKey(days[0].stops);
 const path = [[114, 22], [114.05, 22.01], [115, 23], [115.5, 23.6], [116, 24]];
 const recorded = { legs: { a: { distance: 12, duration: 6, tolls: 0 } } };
+
+test("reads a saved day path or its available segments without connecting missing legs", () => {
+  const segment = path.slice(0, 3);
+  const saved = { [routeCacheKey([a, b])]: segment };
+  assert.deepEqual(recordedDayPaths([a, b, c], saved), [segment]);
+  assert.deepEqual(recordedDayPaths([a, b, c], { ...saved, [dayKey]: path }), [path]);
+  assert.deepEqual(recordedDayPaths([c, b, a], saved), []);
+});
+
+test("totals each recorded metric independently and preserves genuine zeroes", () => {
+  const partial = [{ tolls: 0, distance: 15 }, { tolls: 0, duration: 5 }];
+  assert.equal(totalRecordedMetric(partial, "tolls"), 0);
+  assert.equal(totalRecordedMetric(partial, "distance"), undefined);
+  assert.equal(totalRecordedMetric(partial, "duration"), undefined);
+  assert.equal(totalRecordedMetric([...partial, undefined], "tolls"), undefined);
+  assert.equal(totalRecordedMetric([], "duration"), undefined);
+});
 
 test("complete archived day geometry avoids fetching paths and existing zero tolls survive", () => {
   const cached = { [legCacheKey(a, b)]: { distance: 99, duration: 45, tolls: 10 } };

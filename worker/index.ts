@@ -3,7 +3,7 @@ import { handleImageOptimization, DEFAULT_DEVICE_SIZES, DEFAULT_IMAGE_SIZES } fr
 import handler from "vinext/server/app-router-entry";
 import { daxinganlingDays, initialDays as importedInitialDays, tibetDays } from "../app/roadbook-data";
 import { readMapResult, storeMapResult } from "./map-cache";
-import { manageShares, readPublicShare, revokeUserShares, sharePageAvailable } from "./shares";
+import { manageShares, readArchivedRoadbookMap, readPublicShare, revokeUserShares, sharePageAvailable } from "./shares";
 import { inputTipsToPois, rankAmapPois } from "./amap-search";
 import { extractHighwayPath, rankRouteServiceAreas, sampleRouteSearchPoints } from "./service-areas";
 export { ShareAlias } from "./share-alias";
@@ -93,6 +93,16 @@ type RoadbookRecord = {
   updated: string;
   startDate?: string;
   days: unknown[];
+};
+export type AdminRoadbookSummary = {
+  ownerId: string;
+  username: string;
+  id: string;
+  title: string;
+  region: string;
+  startDate: string;
+  dayCount: number;
+  stopCount: number;
 };
 function normalizeCoordinate(value: string | null) {
   if (!value) return null;
@@ -484,6 +494,69 @@ function userRoadbookStorageKey(userId: string) {
   return `${ROADBOOK_USER_STORAGE_PREFIX}${userId}`;
 }
 
+async function readRoadbookLibrary(kv: KVNamespace, owner?: Pick<UserRecord, "id" | "username"> | null) {
+  let books = await kv.get(owner ? userRoadbookStorageKey(owner.id) : ROADBOOK_STORAGE_KEY, "json");
+  // Installations upgraded from single-account mode can still have the
+  // admin's library under the original key. An explicitly empty library wins.
+  if (owner?.username === ADMIN_USERNAME && !Array.isArray(books)) {
+    books = await kv.get(ROADBOOK_STORAGE_KEY, "json");
+  }
+  return Array.isArray(books) ? books : null;
+}
+
+async function adminRoadbooks(request: Request, url: URL, env: Env, currentUser: SessionUserRecord | null) {
+  const headers = { "Cache-Control": "private, no-store" };
+  const error = (status: number, reason: string) => Response.json({ ok: false, error: reason }, { status, headers });
+  if (!currentUser) return error(401, "unauthorized");
+  if (currentUser.username !== ADMIN_USERNAME) return error(403, "forbidden");
+  if (request.method !== "GET") return Response.json({ ok: false, error: "method_not_allowed" }, { status: 405, headers: { ...headers, Allow: "GET" } });
+  const kv = env.ROADBOOK_KV;
+  if (!kv) return error(503, "storage_unconfigured");
+
+  try {
+    const ownerId = url.searchParams.get("ownerId");
+    const roadbookId = url.searchParams.get("roadbookId");
+    if (ownerId !== null || roadbookId !== null) {
+      if (!ownerId || !/^[A-Za-z0-9_-]{3,100}$/.test(ownerId) || !roadbookId) return error(400, "invalid_roadbook");
+      const owner = await getUserById(env, ownerId);
+      if (!owner || owner.id !== ownerId) return error(404, "roadbook_not_found");
+      const books = await readRoadbookLibrary(kv, owner);
+      const roadbook = books?.find((book) => book?.id === roadbookId);
+      if (!roadbook) return error(404, "roadbook_not_found");
+      const map = await readArchivedRoadbookMap(kv, owner.id, roadbook);
+      return Response.json({ ok: true, owner: { id: owner.id, username: owner.username }, roadbook, ...map }, { headers });
+    }
+
+    // A library is one KV value per owner. Bound work per request and release
+    // the full itinerary before reading the next owner's library.
+    const cursor = url.searchParams.get("cursor") || undefined;
+    const page = await kv.list({ prefix: USERNAME_STORAGE_PREFIX, limit: 12, cursor });
+    const roadbooks: AdminRoadbookSummary[] = [];
+    for (const key of page.keys) {
+      const owner = await kv.get<UserRecord>(key.name, "json");
+      if (!owner?.id || !owner.username) continue;
+      const books = await readRoadbookLibrary(kv, owner);
+      for (const book of books ?? []) {
+        if (typeof book?.id !== "string" || !book.id) continue;
+        const days: { stops?: unknown[] }[] = Array.isArray(book.days) ? book.days : [];
+        roadbooks.push({
+          ownerId: owner.id,
+          username: owner.username,
+          id: book.id,
+          title: typeof book.title === "string" && book.title.trim() ? book.title : "未命名路书",
+          region: typeof book.region === "string" ? book.region : "",
+          startDate: typeof book.startDate === "string" ? book.startDate : "",
+          dayCount: days.length,
+          stopCount: days.reduce((total, day) => total + (Array.isArray(day?.stops) ? day.stops.length : 0), 0),
+        });
+      }
+    }
+    return Response.json({ ok: true, roadbooks, nextCursor: page.list_complete ? null : page.cursor }, { headers });
+  } catch {
+    return error(503, "storage_unavailable");
+  }
+}
+
 function amapCacheScope(user?: SessionUserRecord | null) {
   return user ? `user:${user.id}:` : "";
 }
@@ -596,6 +669,8 @@ const worker = {
     const allowRegister = isRegistrationAllowed(env);
     const accountMode = await accountAuthEnabled(env);
     let currentUser = accountMode ? await getSessionUser(request, env) : null;
+
+    if (url.pathname === "/api/admin/roadbooks") return adminRoadbooks(request, url, env, currentUser);
 
     // A public token lets visitors read; restoring an expired token requires
     // a management session, or the legacy installation's site password.
@@ -750,15 +825,8 @@ const worker = {
 
     if (url.pathname === "/api/roadbooks" && request.method === "GET") {
       if (!env.ROADBOOK_KV) return Response.json({ ok: false, error: "storage_unconfigured" }, { status: 503 });
-      const storageKey = accountMode && currentUser ? userRoadbookStorageKey(currentUser.id) : ROADBOOK_STORAGE_KEY;
-      let roadbooks = await env.ROADBOOK_KV.get(storageKey, "json");
-      // 将原来无账号版本的全局路书一次性归属给新建的 admin，其他用户从
-      // 空白路书开始，避免把旧用户的数据带入新账号。
-      if (accountMode && currentUser?.username === ADMIN_USERNAME && !Array.isArray(roadbooks)) {
-        const legacyRoadbooks = await env.ROADBOOK_KV.get(ROADBOOK_STORAGE_KEY, "json");
-        if (Array.isArray(legacyRoadbooks)) roadbooks = legacyRoadbooks;
-      }
-      return Response.json({ ok: true, roadbooks: Array.isArray(roadbooks) ? roadbooks : accountMode ? [] : null }, { headers: { "Cache-Control": "no-store" } });
+      const roadbooks = await readRoadbookLibrary(env.ROADBOOK_KV, currentUser);
+      return Response.json({ ok: true, roadbooks: roadbooks ?? (accountMode ? [] : null) }, { headers: { "Cache-Control": "no-store" } });
     }
 
     if (url.pathname === "/api/roadbooks" && request.method === "PUT") {

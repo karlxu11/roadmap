@@ -4,13 +4,14 @@
 import { startTransition, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { flushSync } from "react-dom";
 import Link from "next/link";
+import { AdminRoadbookLibrary } from "./admin-roadbook-library";
 import { daxinganlingDays, initialDays as importedDays, tibetDays } from "./roadbook-data";
 import { resolveHydratedRoadbooks, resolveSuccessfulSaveDuringBaselineMigration, resolveUseCloudAfterBaselineMigration } from "./merge-roadbooks";
 import { failedRoute, nextRouteRetry, restoreRouteRetry, routeCanRun, type RouteRetry } from "./route-retry";
 import { combineRoutePaths, hasDrawableRoutePath, normalizeRoutePath, projectRoutePaths } from "./route-path";
 import { inlineShareUrl, publishShare } from "./share-url";
 import { fillMissingShareRoutes, hasDetailedSharePath, shareRouteCoverage } from "./share-routes";
-import { legCacheKey, mergeCachedLeg, planShareRoutes, routeCacheKey, sampleRoutePath, type CachedLeg } from "./prepare-share-routes";
+import { legCacheKey, mergeCachedLeg, planShareRoutes, recordedDayPaths, routeCacheKey, sampleRoutePath, totalRecordedMetric, type CachedLeg } from "./prepare-share-routes";
 import { mergeShareHistory, renewalDurations, shareAvailability, shareManagementRows, type CloudShareLink, type RenewalDuration, type ShareLink } from "./share-management";
 import { normalizedStayMinutes } from "./stay-time";
 import { collectPrintLegs, preparePrintMetrics, readPrintMetrics, type PrintMetric } from "./print-metrics";
@@ -69,6 +70,8 @@ type SharedSnapshot = {
   createdAt: string;
 };
 
+type ReadOnlyRoadbook = Pick<SharedSnapshot, "roadbook" | "legs" | "paths">;
+
 type PartialRenewal = { token: string; scope: string; snapshot: SharedSnapshot; message: string };
 type RenewalResult = string | PartialRenewal | null;
 
@@ -80,6 +83,7 @@ type RouteServiceArea = { id?: string; name: string; address: string; type: stri
 type ServiceAreaLegState = { status: "loading" } | { status: "ready"; highway: boolean; items: RouteServiceArea[] } | { status: "error" };
 type ServiceAreaPayload = { status?: string; info?: string; highway?: boolean; serviceAreas?: RouteServiceArea[] };
 type AppUser = { id: string; username: string; displayName: string };
+type AdminReader = { status: "loading" } | { status: "error"; message: string } | { status: "ready"; username: string };
 type AdminUserSummary = {
   id: string;
   username: string;
@@ -143,6 +147,8 @@ const BACKGROUND_ROUTE_DELAY = 4000;
 const DEFAULT_EDITOR_WIDTH = 67;
 const SEARCH_CACHE_TTL = 10 * 60 * 1000;
 const SHARE_QUERY_KEY = "share";
+// Fully navigate between the private reader and the editable workspace.
+const ADMIN_LIBRARY_URL = "/?adminLibrary=1";
 const SHARE_LINKS_KEY = "roadbook-share-links-v1";
 const SHARE_LINK_TTL = 30 * 24 * 60 * 60 * 1000;
 
@@ -525,6 +531,21 @@ function normalizeStoredRoadbooks(value: unknown): Roadbook[] {
   return value.map(normalizeStoredRoadbook).filter((roadbook): roadbook is Roadbook => Boolean(roadbook));
 }
 
+async function fetchAdminRoadbook(params: URLSearchParams, signal: AbortSignal): Promise<{ username: string; snapshot: ReadOnlyRoadbook } | { error: string }> {
+  const ownerId = params.get("ownerId");
+  const roadbookId = params.get("adminRoadbook");
+  if (!ownerId || !roadbookId) return { error: "路书地址不完整，请返回列表重新选择。" };
+  const query = new URLSearchParams({ ownerId, roadbookId });
+  const response = await fetch(`/api/admin/roadbooks?${query}`, { headers: { Accept: "application/json" }, cache: "no-store", signal });
+  if (response.status === 401 || response.status === 403) return { error: "请使用管理员账号登录后查看。" };
+  if (response.status === 404) return { error: "这条路书已不存在，请返回列表刷新。" };
+  if (!response.ok) return { error: "暂时无法读取路书，请稍后重试。" };
+  const data = await response.json() as { owner?: { id: string; username: string }; roadbook?: unknown } & Partial<Pick<SharedSnapshot, "legs" | "paths">>;
+  const [roadbook] = normalizeRoadbookDates([data.roadbook]);
+  if (data.owner?.id !== ownerId || !data.owner.username || roadbook?.id !== roadbookId) return { error: "路书数据不完整，请返回列表刷新。" };
+  return { username: data.owner.username, snapshot: { roadbook, legs: data.legs ?? {}, paths: data.paths } };
+}
+
 function searchCityHint(stop?: Stop) {
   if (!stop) return "";
   return stop.area.split("·")[0]?.trim() ?? "";
@@ -546,7 +567,7 @@ function normalizeDayDates(days: DayPlan[]) {
   });
 }
 
-function normalizeRoadbookDates(roadbooks: Roadbook[]) {
+function normalizeRoadbookDates(roadbooks: unknown) {
   return normalizeStoredRoadbooks(roadbooks).map((roadbook) => {
     const startDate = getRoadbookStartDate(roadbook);
     return {
@@ -685,7 +706,7 @@ async function fetchRemoteRoadbooks(storageScope = "legacy") {
   if (!response.ok) throw new Error(`roadbook-storage-${response.status}`);
   const payload = await response.json() as { roadbooks?: unknown };
   if (!Array.isArray(payload.roadbooks)) return null;
-  const normalized = normalizeRoadbookDates(payload.roadbooks as Roadbook[]);
+  const normalized = normalizeRoadbookDates(payload.roadbooks);
   if (!normalized.length) return storageScope === "legacy" ? { roadbooks: [makeFirstRoadbook()], added: true } : null;
   if (storageScope !== "legacy") return { roadbooks: normalized, added: false };
   const seeded = ensureImportedRoadbook(normalized);
@@ -879,6 +900,14 @@ function formatTolls(tolls?: number) {
   return `${tolls.toFixed(2)} 元`;
 }
 
+function formatRecordedLeg({ distance, duration, tolls }: SharedLegMetric) {
+  return [
+    distance === undefined ? "里程未记录" : `约 ${formatDistance(distance)}`,
+    duration === undefined ? "驾驶时间未记录" : formatDuration(duration),
+    tolls === undefined ? "高速费未记录" : `高速费 ${formatTolls(tolls)}`,
+  ].join(" · ");
+}
+
 function extractClock(value: string) {
   return value.match(/\b\d{1,2}:\d{2}\b/)?.[0] ?? "09:00";
 }
@@ -958,15 +987,17 @@ export default function Home() {
   const activeRoadbook = roadbooks.find((roadbook) => roadbook.id === activeRoadbookId) ?? roadbooks[0];
   const starterTrip = activeRoadbook;
   const days = activeRoadbook.days;
-  const [sharedSnapshot, setSharedSnapshot] = useState<SharedSnapshot | null>(null);
+  const [sharedSnapshot, setSharedSnapshot] = useState<ReadOnlyRoadbook | null>(null);
+  const [adminReader, setAdminReader] = useState<AdminReader | null>(null);
   const [shareLoadError, setShareLoadError] = useState(false);
-  const readOnly = Boolean(sharedSnapshot);
+  const readOnly = Boolean(sharedSnapshot || adminReader);
   const [shareMapMode, setShareMapMode] = useState<"overview" | "day">("overview");
   const [selectedDayId, setSelectedDayId] = useState(() => defaultRoadbook().days[0].id);
   const [query, setQuery] = useState("");
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
   const [showSettings, setShowSettings] = useState(false);
   const [showAdminUsers, setShowAdminUsers] = useState(false);
+  const [showAdminLibrary, setShowAdminLibrary] = useState(false);
   const [adminUsers, setAdminUsers] = useState<AdminUserSummary[]>([]);
   const [isLoadingAdminUsers, setIsLoadingAdminUsers] = useState(false);
   const [adminUsersError, setAdminUsersError] = useState("");
@@ -1052,6 +1083,7 @@ export default function Home() {
   }), [days]);
   const roadbookOverviewPaths = useMemo(() => days.flatMap((day) => {
     if (day.stops.length < 2) return [];
+    if (adminReader) return recordedDayPaths(day.stops, sharedSnapshot?.paths);
     if (readOnly) {
       const path = sharedSnapshot?.paths?.[routeCacheKey(day.stops)];
       return hasDetailedSharePath(path, day.stops) ? [path] : [];
@@ -1059,15 +1091,16 @@ export default function Home() {
     const combinedPath = combineRoutePaths(day.stops.slice(0, -1).map((stop, index) => routeCacheLegs[legCacheKey(stop, day.stops[index + 1])]?.path));
     const path = combinedPath.length >= 2 ? combinedPath : routeCacheRef.current.paths[routeCacheKey(day.stops)];
     return path?.length && path.length >= 2 ? [path] : [];
-  }), [days, readOnly, routeCacheLegs, sharedSnapshot]);
+  }), [adminReader, days, readOnly, routeCacheLegs, sharedSnapshot]);
   const mapStops = isRoadbookOverview ? overviewStops : selectedDay.stops;
   const mapMarkerStops: MapMarkerStop[] = isRoadbookOverview ? overviewMapMarkers : selectedDay.stops;
   const mapRoutePaths = useMemo(() => {
     if (isRoadbookOverview) return roadbookOverviewPaths;
+    if (adminReader) return recordedDayPaths(selectedDay.stops, sharedSnapshot?.paths);
     if (!readOnly || !sharedSnapshot) return [] as Array<Array<[number, number]>>;
     const path = sharedSnapshot.paths?.[routeCacheKey(selectedDay.stops)];
     return hasDetailedSharePath(path, selectedDay.stops) ? [path] : [];
-  }, [isRoadbookOverview, readOnly, roadbookOverviewPaths, selectedDay.stops, sharedSnapshot]);
+  }, [adminReader, isRoadbookOverview, readOnly, roadbookOverviewPaths, selectedDay.stops, sharedSnapshot]);
   const sharedMapProjection = useMemo(() => projectRoutePaths(mapRoutePaths, mapMarkerStops, mapStops), [mapMarkerStops, mapRoutePaths, mapStops]);
   const mapMarkerDependencyKey = useMemo(() => mapMarkerStops.map((stop) => `${stop.id}:${stop.lng.toFixed(6)},${stop.lat.toFixed(6)}`).join("|"), [mapMarkerStops]);
   const deferredMapMarkerDependencyKey = useDeferredValue(mapMarkerDependencyKey);
@@ -1116,13 +1149,14 @@ export default function Home() {
   }, [dayDistanceSummaries, selectedDayIndex]);
   const routeSummary = useMemo(() => {
     if (selectedDay.stops.length < 2) return null;
-    const legs = selectedDay.stops.slice(0, -1).map((stop) => displayLegMetrics[stop.id]).filter((metric) => metric?.status === "ready");
-    const expectedLegs = Math.max(selectedDay.stops.length - 1, 0);
-    if (legs.length !== expectedLegs) return null;
+    const legs = selectedDay.stops.slice(0, -1).map((stop) => {
+      const metric = displayLegMetrics[stop.id];
+      return metric?.status === "ready" ? metric : undefined;
+    });
     return {
-      distance: legs.reduce((sum, leg) => sum + (leg.distance ?? 0), 0),
-      duration: legs.reduce((sum, leg) => sum + (leg.duration ?? 0), 0),
-      tolls: legs.every((leg) => typeof leg.tolls === "number") ? legs.reduce((sum, leg) => sum + (leg.tolls ?? 0), 0) : undefined,
+      distance: totalRecordedMetric(legs, "distance"),
+      duration: totalRecordedMetric(legs, "duration"),
+      tolls: totalRecordedMetric(legs, "tolls"),
     };
   }, [displayLegMetrics, selectedDay.stops]);
   const selectedDayHasRouteError = !readOnly && selectedDay.stops.slice(0, -1).some((stop) => displayLegMetrics[stop.id]?.status === "error");
@@ -1157,8 +1191,8 @@ export default function Home() {
   }, [days, displayLegMetrics, routeCacheLegs, routeCacheVersion, selectedDay, selectedDayIndex, sharedSnapshot]);
   const cumulativeTollsComplete = cumulativeTollDays.every(({ complete }) => complete);
   const cumulativeTollsAmount = cumulativeTollsComplete ? cumulativeTollDays.reduce((sum, item) => sum + (item.amount ?? 0), 0) : undefined;
-  const routeDistance = routeSummary ? formatDistance(routeSummary.distance) : selectedDay.stops.length < 2 ? "待规划" : readOnly ? "未记录" : selectedDayHasRouteError ? "正在重试…" : mapReady ? "正在计算" : "待规划";
-  const routeDuration = routeSummary ? formatDuration(routeSummary.duration) : selectedDay.stops.length < 2 ? "待规划" : readOnly ? "未记录" : selectedDayHasRouteError ? "正在重试…" : mapReady ? "正在计算" : "待规划";
+  const routeDistance = routeSummary?.distance !== undefined ? formatDistance(routeSummary.distance) : selectedDay.stops.length < 2 ? "待规划" : readOnly ? "未记录" : selectedDayHasRouteError ? "正在重试…" : mapReady ? "正在计算" : "待规划";
+  const routeDuration = routeSummary?.duration !== undefined ? formatDuration(routeSummary.duration) : selectedDay.stops.length < 2 ? "待规划" : readOnly ? "未记录" : selectedDayHasRouteError ? "正在重试…" : mapReady ? "正在计算" : "待规划";
   const departureStop = selectedDay.stops.find((stop) => stop.kind === "出发");
   const departureTime = departureStop ? extractClock(departureStop.duration) : "09:00";
   const stopSchedule = useMemo(() => {
@@ -1259,6 +1293,32 @@ export default function Home() {
   }
 
   useEffect(() => {
+    // The admin detail endpoint authenticates this view. Skip the editor's
+    // account hydration, draft storage and map settings throughout its lifetime.
+    const params = new URLSearchParams(window.location.search);
+    if (params.has("adminRoadbook")) {
+      const controller = new AbortController();
+      queueMicrotask(() => { if (!controller.signal.aborted) setAdminReader({ status: "loading" }); });
+      void fetchAdminRoadbook(params, controller.signal).then((result) => {
+        if (controller.signal.aborted) return;
+        if ("error" in result) {
+          setAdminReader({ status: "error", message: result.error });
+          return;
+        }
+        const { username, snapshot } = result;
+        const { roadbook } = snapshot;
+        setSharedSnapshot(snapshot);
+        setRoadbooksState([roadbook]);
+        setActiveRoadbookId(roadbook.id);
+        setSelectedDayId(roadbook.days[0].id);
+        setShareMapMode("day");
+        setStorageStatus("remote");
+        setAdminReader({ status: "ready", username });
+      }).catch(() => {
+        if (!controller.signal.aborted) setAdminReader({ status: "error", message: "请检查网络后重试。" });
+      });
+      return () => controller.abort();
+    }
     if (hasShareQuery()) {
       queueMicrotask(() => setAuthReady(true));
       return;
@@ -1276,6 +1336,7 @@ export default function Home() {
       .then((user) => {
         if (cancelled) return;
         setAuthUser(user);
+        if (user?.username === "admin" && new URLSearchParams(window.location.search).get("adminLibrary") === "1") setShowAdminLibrary(true);
         setAuthReady(true);
       })
       .catch(() => {
@@ -2536,7 +2597,7 @@ export default function Home() {
         setRouteCacheVersion((version) => version + 1);
         setSelectedRouteCacheVersion((version) => version + 1);
       }
-      if (prepared.missingCount) {
+      if (prepared.missingCount && !adminReader) {
         flash(sharedSnapshot
           ? `分享内容缺少 ${prepared.missingCount} 个路段的距离或时间，请更新分享后再导出`
           : `还有 ${prepared.missingCount} 个路段未能计算，请检查地图配置或网络后重试导出`);
@@ -2647,6 +2708,7 @@ export default function Home() {
   }
 
   async function shareRoadbook() {
+    if (adminReader) return;
     if (readOnly) {
       try {
         await navigator.clipboard.writeText(window.location.href);
@@ -2790,6 +2852,14 @@ export default function Home() {
     }
   }
 
+  function toggleAdminLibrary(open: boolean) {
+    const url = new URL(window.location.href);
+    if (open) url.searchParams.set("adminLibrary", "1");
+    else url.searchParams.delete("adminLibrary");
+    window.history.replaceState(window.history.state, "", url);
+    setShowAdminLibrary(open);
+  }
+
   function openAdminUsers() {
     if (readOnly || authUser?.username !== "admin") return;
     setShowAdminUsers(true);
@@ -2811,6 +2881,10 @@ export default function Home() {
     return <main className="share-error-page"><div className="share-error-card"><RoadbookMark /><h1>未能确认当前账号</h1><p>请检查网络后重试。如果登录已过期，刷新后可以重新登录。</p><button className="primary-button" type="button" onClick={() => window.location.reload()}>重新加载</button></div></main>;
   }
 
+  if (adminReader && adminReader.status !== "ready") {
+    return <main className="share-error-page"><div className="share-error-card"><RoadbookMark /><h1>{adminReader.status === "loading" ? "正在读取路书…" : "无法打开路书"}</h1>{adminReader.status === "error" && <p>{adminReader.message}</p>}<a className="primary-button" href={ADMIN_LIBRARY_URL}>返回全部路书</a></div></main>;
+  }
+
   if (shareLoadError) {
     return <main className="share-error-page"><div className="share-error-card"><RoadbookMark /><div className="eyebrow">SHARE LINK UNAVAILABLE</div><h1>分享链接无效</h1><p>链接可能被截短、已过期，或已经被创建者撤销。请向分享者重新获取完整链接。</p><Link className="primary-button" href="/">返回首页 <span>→</span></Link></div></main>;
   }
@@ -2826,7 +2900,7 @@ export default function Home() {
           </div>
         </div>
         <div className="top-actions">
-          {readOnly ? <><div className="share-mode-label"><span>分享路书</span><small>路径、费用和时间以快照为准</small></div><span className="route-connection-status"><span className={`route-status-dot ${mapReady ? "connected" : ""}`} />{routeConnectionLabel}</span></> : <><button className="library-button" type="button" onClick={() => setShowLibrary(true)}>☷ 我的路书 <span>{roadbooks.length}</span></button><button className="share-manager-button" type="button" disabled={!authReady || storageStatus === "loading"} onClick={openShareManager}>↗ 分享管理</button>{authUser?.username === "admin" && <button className="admin-users-button" type="button" onClick={openAdminUsers}>用户管理</button>}<div className="top-system-status"><button className="sync-status" type="button" onClick={saveTrip}><span className="status-dot" />{storageStatusLabel}</button><span className="route-connection-status"><span className={`route-status-dot ${mapReady ? "connected" : ""}`} />{routeConnectionLabel}</span></div><button className="map-settings-button" type="button" onClick={() => setShowSettings(true)}>配置地图</button><button className="new-roadbook-button" type="button" onClick={() => setShowLibrary(true)}>＋ 新路书</button><button className="avatar" type="button" onClick={logoutAccount} aria-label={authUser ? `退出 ${authUser.username}` : "用户菜单"} title={authUser ? `当前账号：${authUser.username}，点击退出` : undefined}>{authUser?.username.slice(0, 1).toUpperCase() ?? "Y"}</button></>}
+          {readOnly ? <>{adminReader && <a className="ghost-button" href={ADMIN_LIBRARY_URL}>← 返回全部路书</a>}<div className="share-mode-label"><span>{adminReader ? "管理员只读" : "分享路书"}</span><small>{adminReader ? `所属账号 · ${adminReader.username}` : "路径、费用和时间以快照为准"}</small></div>{!adminReader && <span className="route-connection-status"><span className={`route-status-dot ${mapReady ? "connected" : ""}`} />{routeConnectionLabel}</span>}</> : <><button className="library-button" type="button" onClick={() => setShowLibrary(true)}>☷ 我的路书 <span>{roadbooks.length}</span></button><button className="share-manager-button" type="button" disabled={!authReady || storageStatus === "loading"} onClick={openShareManager}>↗ 分享管理</button>{authUser?.username === "admin" && <><button className="library-button admin-library-trigger" type="button" onClick={() => toggleAdminLibrary(true)}>全部路书</button><button className="admin-users-button" type="button" onClick={openAdminUsers} aria-label="用户管理" title="用户管理">用户管理</button></>}<div className="top-system-status"><button className="sync-status" type="button" onClick={saveTrip}><span className="status-dot" />{storageStatusLabel}</button><span className="route-connection-status"><span className={`route-status-dot ${mapReady ? "connected" : ""}`} />{routeConnectionLabel}</span></div><button className="map-settings-button" type="button" onClick={() => setShowSettings(true)}>配置地图</button><button className="new-roadbook-button" type="button" onClick={() => setShowLibrary(true)}>＋ 新路书</button><button className="avatar" type="button" onClick={logoutAccount} aria-label={authUser ? `退出 ${authUser.username}` : "用户菜单"} title={authUser ? `当前账号：${authUser.username}，点击退出` : undefined}>{authUser?.username.slice(0, 1).toUpperCase() ?? "Y"}</button></>}
         </div>
       </header>
       {showBaselineMigration && !readOnly && (
@@ -2842,7 +2916,7 @@ export default function Home() {
       <div ref={workspaceRef} className={`workspace ${isRoadbookOverview ? "share-overview-workspace" : ""}`} style={{ "--editor-track": `${editorWidth}fr`, "--map-track": `${100 - editorWidth}fr` } as CSSProperties}>
         <aside className="sidebar">
           <div className="sidebar-intro">
-            <div className="eyebrow">MY ROADBOOK / {String(roadbooks.findIndex((roadbook) => roadbook.id === activeRoadbookId) + 1).padStart(2, "0")}</div>
+            <div className="eyebrow">{adminReader ? "全部路书" : `MY ROADBOOK / ${String(roadbooks.findIndex((roadbook) => roadbook.id === activeRoadbookId) + 1).padStart(2, "0")}`}</div>
             <h1>{starterTrip.title}</h1>
             <p>{starterTrip.description}</p>
             <div className="trip-meta"><span>⌖ {starterTrip.region} · {days.length} 天</span><span>◇ {totalStops} 个地点</span></div>
@@ -2890,18 +2964,18 @@ export default function Home() {
           <div className="editor-head">
             <div>
               <div className="crumb">{starterTrip.title} <span>/</span> 第 {days.findIndex((day) => day.id === selectedDayId) + 1} 天</div>
-              <div className="title-row"><input readOnly={readOnly} aria-label="编辑当天标题" value={selectedDay.title} onChange={(event) => updateSelectedDay((day) => ({ ...day, title: event.target.value }))} />{!readOnly && <span className="edit-hint">↗</span>}</div>
-              <input className="subtitle-input" readOnly={readOnly} aria-label="编辑当天副标题" value={selectedDay.subtitle} onChange={(event) => updateSelectedDay((day) => ({ ...day, subtitle: event.target.value }))} />
+              <div className="title-row"><input readOnly={readOnly} aria-label={readOnly ? "当天标题" : "编辑当天标题"} value={selectedDay.title} onChange={(event) => updateSelectedDay((day) => ({ ...day, title: event.target.value }))} />{!readOnly && <span className="edit-hint">↗</span>}</div>
+              <input className="subtitle-input" readOnly={readOnly} aria-label={readOnly ? "当天副标题" : "编辑当天副标题"} value={selectedDay.subtitle} onChange={(event) => updateSelectedDay((day) => ({ ...day, subtitle: event.target.value }))} />
             </div>
-            <div className="editor-actions">{!readOnly && <button className="ghost-button" type="button" onClick={() => openPlaceSearch()}>＋ 添加地点</button>}{!readOnly && <button className="ghost-button" type="button" onClick={() => setShowCopyRoadbook(true)}>⧉ 复制当前路书</button>}<button className="export-button" type="button" disabled={printProgress !== null || storageStatus === "loading"} aria-busy={printProgress !== null} onClick={() => void exportPdf()}>{printProgress ? `正在准备打印${printProgress.total ? ` ${printProgress.completed}/${printProgress.total}` : ""}…` : "↗ 导出 PDF"}</button>{!readOnly && <button className="share-button" type="button" disabled={isPreparingShare} onClick={() => void shareRoadbook()}>{isPreparingShare ? "正在补齐全程路线…" : "↗ 分享路书"}</button>}{readOnly && <button className="share-button" type="button" onClick={() => void shareRoadbook()}>↗ 复制分享链接</button>}{!readOnly && <button className="primary-button" type="button" onClick={saveTrip}>保存路书 <span>⌘ S</span></button>}<a className="mobile-navigation-button" href={amapNavigationUrl(selectedDay.stops)} onClick={(event) => navigateWithAmapApp(event, selectedDay.stops)} target="_blank" rel="noreferrer">↗ 高德导航</a></div>
+            <div className="editor-actions">{!readOnly && <button className="ghost-button" type="button" onClick={() => openPlaceSearch()}>＋ 添加地点</button>}{!readOnly && <button className="ghost-button" type="button" onClick={() => setShowCopyRoadbook(true)}>⧉ 复制当前路书</button>}<button className="export-button" type="button" disabled={printProgress !== null || storageStatus === "loading"} aria-busy={printProgress !== null} onClick={() => void exportPdf()}>{printProgress ? `正在准备打印${printProgress.total ? ` ${printProgress.completed}/${printProgress.total}` : ""}…` : "↗ 导出 PDF"}</button>{!readOnly && <button className="share-button" type="button" disabled={isPreparingShare} onClick={() => void shareRoadbook()}>{isPreparingShare ? "正在补齐全程路线…" : "↗ 分享路书"}</button>}{readOnly && !adminReader && <button className="share-button" type="button" onClick={() => void shareRoadbook()}>↗ 复制分享链接</button>}{!readOnly && <button className="primary-button" type="button" onClick={saveTrip}>保存路书 <span>⌘ S</span></button>}<a className="mobile-navigation-button" href={amapNavigationUrl(selectedDay.stops)} onClick={(event) => navigateWithAmapApp(event, selectedDay.stops)} target="_blank" rel="noreferrer">↗ 高德导航</a></div>
           </div>
 
-          <div className="stats-strip"><div className="date-stat"><span className="stat-label">当日日期</span><input className="departure-date" readOnly={readOnly} disabled={readOnly} type="date" value={selectedDayDateValue} aria-label="修改当日日期" onInput={(event) => updateSelectedDayDate(event.currentTarget.value)} /></div><div><span className="stat-label">总里程</span><strong>{routeDistance}</strong></div><div><span className="stat-label">预计驾驶</span><strong>{routeDuration}</strong></div><div><span className="stat-label">游玩停留</span><strong>{dayStaySeconds ? formatDuration(dayStaySeconds) : "未安排"}</strong></div><div><span className="stat-label">预计结束</span><strong>{dayEndTime || "待规划"}</strong></div><div><span className="stat-label">当日高速费</span><strong>{routeSummary ? formatTolls(routeSummary.tolls) : readOnly ? "未记录" : selectedDayHasRouteError ? "正在重试…" : amapLoaded ? "计算中…" : "待获取"}</strong></div><div className="cumulative-toll-stat"><span className="stat-label">截至当前累计高速费</span><button className="cumulative-toll-button" type="button" onClick={() => setShowCumulativeTolls(true)} aria-haspopup="dialog">{cumulativeTollsComplete ? `${formatTolls(cumulativeTollsAmount)} · 查看` : readOnly ? "未记录 · 查看" : selectedDayHasRouteError ? "正在重试… · 查看" : amapLoaded ? "计算中…" : "点击计算"}</button></div><div className="cumulative-distance-stat"><span className="stat-label">截至当前累计总里程</span><strong>{cumulativeDistanceSummary.complete ? formatKilometers(cumulativeDistanceSummary.distance) : readOnly ? "未完整记录" : selectedDayHasRouteError ? "正在重试…" : amapLoaded ? "计算中…" : "待连接高德"}</strong></div></div>
+          <div className="stats-strip"><div className="date-stat"><span className="stat-label">当日日期</span><input className="departure-date" readOnly={readOnly} disabled={readOnly} type="date" value={selectedDayDateValue} aria-label={readOnly ? "当日日期" : "修改当日日期"} onInput={(event) => updateSelectedDayDate(event.currentTarget.value)} /></div><div><span className="stat-label">总里程</span><strong>{routeDistance}</strong></div><div><span className="stat-label">预计驾驶</span><strong>{routeDuration}</strong></div><div><span className="stat-label">游玩停留</span><strong>{dayStaySeconds ? formatDuration(dayStaySeconds) : "未安排"}</strong></div><div><span className="stat-label">预计结束</span><strong>{dayEndTime || "待规划"}</strong></div><div><span className="stat-label">当日高速费</span><strong>{routeSummary?.tolls !== undefined ? formatTolls(routeSummary.tolls) : readOnly ? "未记录" : selectedDayHasRouteError ? "正在重试…" : amapLoaded ? "计算中…" : "待获取"}</strong></div><div className="cumulative-toll-stat"><span className="stat-label">截至当前累计高速费</span><button className="cumulative-toll-button" type="button" onClick={() => setShowCumulativeTolls(true)} aria-haspopup="dialog">{cumulativeTollsComplete ? `${formatTolls(cumulativeTollsAmount)} · 查看` : readOnly ? "未记录 · 查看" : selectedDayHasRouteError ? "正在重试… · 查看" : amapLoaded ? "计算中…" : "点击计算"}</button></div><div className="cumulative-distance-stat"><span className="stat-label">截至当前累计总里程</span><strong>{cumulativeDistanceSummary.complete ? formatKilometers(cumulativeDistanceSummary.distance) : readOnly ? "未完整记录" : selectedDayHasRouteError ? "正在重试…" : amapLoaded ? "计算中…" : "待连接高德"}</strong></div></div>
 
           <div className="stops-section">
-            <div className="section-heading"><div><div className="eyebrow">DAY {String(days.findIndex((day) => day.id === selectedDayId) + 1).padStart(2, "0")} / TIMELINE</div><h2>这一天，去哪里</h2></div><span className="section-note">{readOnly ? "路径、费用和时间以分享时记录为准" : "拖动顺序也可以，先把想去的地方放进来"}</span></div>
+            <div className="section-heading"><div><div className="eyebrow">DAY {String(days.findIndex((day) => day.id === selectedDayId) + 1).padStart(2, "0")} / TIMELINE</div><h2>这一天，去哪里</h2></div><span className="section-note">{adminReader ? "行程以云端原稿为准" : readOnly ? "路径、费用和时间以分享时记录为准" : "拖动顺序也可以，先把想去的地方放进来"}</span></div>
             <div className="timeline">
-              {selectedDay.stops.length === 0 && <div className="empty-day-state"><span>⌖</span><strong>这一天还没有地点</strong><p>先添加一个出发点，再继续安排当天行程。</p>{!readOnly && <button className="primary-button" type="button" onClick={() => openPlaceSearch()}>＋ 添加第一个地点</button>}</div>}
+              {selectedDay.stops.length === 0 && <div className="empty-day-state"><span>⌖</span><strong>这一天还没有地点</strong>{!readOnly && <p>先添加一个出发点，再继续安排当天行程。</p>}{!readOnly && <button className="primary-button" type="button" onClick={() => openPlaceSearch()}>＋ 添加第一个地点</button>}</div>}
               {selectedDay.stops.map((stop, index) => {
                 const destination = selectedDay.stops[index + 1];
                 const serviceAreaKey = destination ? legCacheKey(stop, destination) : "";
@@ -2914,9 +2988,9 @@ export default function Home() {
                     <div className="stop-main">
                       <div>
                         {stop.kind === "出发" ? <>
-                          <div className="stop-kicker"><span className="kind-pill orange">{stop.kind}</span><input className="departure-time" readOnly={readOnly} disabled={readOnly} type="time" value={extractClock(stop.duration)} aria-label={`修改${stop.name}出发时间`} onChange={(event) => updateDepartureTime(stop.id, event.target.value)} /></div>
+                          <div className="stop-kicker"><span className="kind-pill orange">{stop.kind}</span><input className="departure-time" readOnly={readOnly} disabled={readOnly} type="time" value={extractClock(stop.duration)} aria-label={`${readOnly ? "" : "修改"}${stop.name}出发时间`} onChange={(event) => updateDepartureTime(stop.id, event.target.value)} /></div>
                           <h3>{stop.name}</h3>
-                          {index < selectedDay.stops.length - 1 && <div className="leg-summary"><span>↘</span>{displayLegMetrics[stop.id]?.status === "loading" ? "正在计算路线…" : displayLegMetrics[stop.id]?.status === "ready" ? <>约 {formatDistance(displayLegMetrics[stop.id].distance)} · {formatDuration(displayLegMetrics[stop.id].duration)}</> : readOnly ? "分享时未记录该路段" : "路线距离待加载"}</div>}
+                          {index < selectedDay.stops.length - 1 && <div className="leg-summary"><span>↘</span>{displayLegMetrics[stop.id]?.status === "loading" ? "正在计算路线…" : adminReader && displayLegMetrics[stop.id] ? formatRecordedLeg(displayLegMetrics[stop.id]) : displayLegMetrics[stop.id]?.status === "ready" ? <>约 {formatDistance(displayLegMetrics[stop.id].distance)} · {formatDuration(displayLegMetrics[stop.id].duration)}</> : adminReader ? "该路段未记录" : readOnly ? "分享时未记录该路段" : "路线距离待加载"}</div>}
                         </> : <div className="stop-destination-line">
                           <span className={`kind-pill ${stop.kind === "住宿" ? "green" : ""}`}>{stop.kind}</span>
                           <h3 className="stop-inline-name">{stop.name}</h3>
@@ -2925,13 +2999,13 @@ export default function Home() {
                             {readOnly ? (stopStayMinutes(stop) > 0 && <span className="stop-stay">停留 {formatStayLabel(stopStayMinutes(stop))}</span>) : <label className="stay-control"><span>停留</span><select className="stay-time" value={stopStayMinutes(stop)} aria-label={`修改${stop.name}停留时间`} onChange={(event) => updateStayMinutes(stop.id, Number(event.target.value))}>{stayOptionsFor(stopStayMinutes(stop)).map((option) => <option key={option.minutes} value={option.minutes}>{option.label}</option>)}</select></label>}
                             {stopStayMinutes(stop) > 0 && stopLeaveTimes[index] && <span className="stop-leave">{stopLeaveTimes[index]} 离开</span>}
                           </div>
-                          {index < selectedDay.stops.length - 1 && <div className="leg-summary"><span>↘</span>{displayLegMetrics[stop.id]?.status === "loading" ? "正在计算路线…" : displayLegMetrics[stop.id]?.status === "ready" ? <>约 {formatDistance(displayLegMetrics[stop.id].distance)} · {formatDuration(displayLegMetrics[stop.id].duration)}</> : readOnly ? "分享时未记录该路段" : "路线距离待加载"}</div>}
+                          {index < selectedDay.stops.length - 1 && <div className="leg-summary"><span>↘</span>{displayLegMetrics[stop.id]?.status === "loading" ? "正在计算路线…" : adminReader && displayLegMetrics[stop.id] ? formatRecordedLeg(displayLegMetrics[stop.id]) : displayLegMetrics[stop.id]?.status === "ready" ? <>约 {formatDistance(displayLegMetrics[stop.id].distance)} · {formatDuration(displayLegMetrics[stop.id].duration)}</> : adminReader ? "该路段未记录" : readOnly ? "分享时未记录该路段" : "路线距离待加载"}</div>}
                         </div>}
                         <a className="stop-navigation-button" href={amapStopNavigationUrl(stop)} target="_blank" rel="noreferrer">导航到这里 ↗</a>
                       </div>
                       {!readOnly && <div className="stop-tools">{stop.kind !== "出发" && <button className="set-departure-button" type="button" onClick={() => setStopAsDeparture(stop.id)} aria-label={`将${stop.name}设为出发点`}>设为出发</button>}<button type="button" onClick={() => openPlaceSearch(stop.id)} aria-label={`修改${stop.name}`}>✎</button><button type="button" onClick={() => moveStop(stop.id, -1)} aria-label="上移地点">↑</button><button type="button" onClick={() => moveStop(stop.id, 1)} aria-label="下移地点">↓</button><button type="button" onClick={() => removeStop(stop.id)} aria-label="删除地点">×</button></div>}
                     </div>
-                    {index === selectedDay.stops.length - 1 && <div className="trip-total-summary"><span>总时长</span><strong>{routeSummary ? formatDuration(routeSummary.duration + dayStaySeconds) : selectedDay.stops.length < 2 ? "待规划" : readOnly ? "未记录" : mapReady ? "正在计算…" : "待连接高德"}</strong>{dayStaySeconds > 0 && <span className="stay-summary">含停留 {formatDuration(dayStaySeconds)}</span>}{routeSummary && <span className="toll-summary">高速费 {formatTolls(routeSummary.tolls)}</span>}{days.at(-1)?.id === selectedDay.id && <span className="toll-summary total-toll-summary">全程高速费 {allRoadbookTolls.complete ? formatTolls(allRoadbookTolls.amount) : readOnly ? "未记录" : amapLoaded ? "计算中…" : "待获取"}</span>}</div>}
+                    {index === selectedDay.stops.length - 1 && <div className="trip-total-summary"><span>总时长</span><strong>{routeSummary?.duration !== undefined ? formatDuration(routeSummary.duration + dayStaySeconds) : selectedDay.stops.length < 2 ? "待规划" : readOnly ? "未记录" : mapReady ? "正在计算…" : "待连接高德"}</strong>{dayStaySeconds > 0 && <span className="stay-summary">含停留 {formatDuration(dayStaySeconds)}</span>}{routeSummary?.tolls !== undefined && <span className="toll-summary">高速费 {formatTolls(routeSummary.tolls)}</span>}{days.at(-1)?.id === selectedDay.id && <span className="toll-summary total-toll-summary">全程高速费 {allRoadbookTolls.complete ? formatTolls(allRoadbookTolls.amount) : readOnly ? "未记录" : amapLoaded ? "计算中…" : "待获取"}</span>}</div>}
                     {!readOnly && editingNoteStopId === stop.id && <div className="stop-note-editor"><textarea value={noteDraft} maxLength={200} autoFocus aria-label={`编辑${stop.name}备注`} placeholder="写下这个途经点的提醒，例如：补能、吃饭或拍照" onChange={(event) => setNoteDraft(event.target.value)} onKeyDown={(event) => { if ((event.metaKey || event.ctrlKey) && event.key === "Enter") saveStopNote(stop.id); if (event.key === "Escape") cancelNoteEdit(); }} /><div className="stop-note-actions"><small>{noteDraft.length}/200 · ⌘↵ 保存</small><div><button type="button" onClick={cancelNoteEdit}>取消</button><button className="save-note-button" type="button" onClick={() => saveStopNote(stop.id)}>保存备注</button></div></div></div>}
                     {!readOnly && editingNoteStopId !== stop.id && <div className={`stop-note ${stop.note ? "has-note" : "empty-note"}`}><span>✦</span>{stop.note ? <><span className="note-text">{stop.note}</span><button type="button" onClick={() => startNoteEdit(stop)}>编辑</button></> : <button type="button" onClick={() => startNoteEdit(stop)}>添加备注</button>}</div>}
                     {readOnly && stop.note && <div className="stop-note has-note"><span>✦</span><span className="note-text">{stop.note}</span></div>}
@@ -2954,18 +3028,18 @@ export default function Home() {
         </>}
 
         <section className="map-panel">
-          <div className="map-topbar"><div><span className="map-label">{isRoadbookOverview ? "ROADBOOK OVERVIEW" : "LIVE MAP / AMAP"}</span><strong>{isRoadbookOverview ? "全程地图总览" : selectedDay.title}</strong></div>{!readOnly && <button className="map-control" type="button" onClick={() => setShowSettings(true)}>{settings.jsKey ? "已连接" : "连接高德"} <span>↗</span></button>}</div>
+          <div className="map-topbar"><div><span className="map-label">{adminReader ? mapRoutePaths.length ? "已保存的行车轨迹" : "行程地点示意图" : isRoadbookOverview ? "ROADBOOK OVERVIEW" : "LIVE MAP / AMAP"}</span><strong>{isRoadbookOverview ? "全程地图总览" : selectedDay.title}</strong></div>{!readOnly && <button className="map-control" type="button" onClick={() => setShowSettings(true)}>{settings.jsKey ? "已连接" : "连接高德"} <span>↗</span></button>}</div>
           <div className={`map-wrap ${mapReady ? "has-amap" : ""} ${isRoadbookOverview ? "overview-map-wrap" : ""}`}>
             <div className="map-fallback" aria-label="路线示意图">
               <div className="map-grid" />
               <div className="map-river" />
               <div className="map-mountain mountain-one" /><div className="map-mountain mountain-two" />
-              {!mapRoutePaths.length && <div className="route-line" />}
+              {!adminReader && !mapRoutePaths.length && <div className="route-line" />}
               {mapRoutePaths.length > 0 && <svg className="snapshot-route" viewBox="0 0 100 100" preserveAspectRatio="none" aria-label={isRoadbookOverview ? "全程路线" : "当天路线"}>{sharedMapProjection.lines.map((line, index) => <polyline key={`${index}-${line.slice(0, 20)}`} points={line} className={isRoadbookOverview ? "overview-route-segment" : undefined} />)}</svg>}
-              {mapMarkerStops.map((stop, index) => { const point = mapRoutePaths.length > 0 ? sharedMapProjection.markers[index] : { x: 18 + (index * 29), y: 66 - (index * 17) }; return <div key={`${stop.id}-${index}`} className={`fallback-marker ${isRoadbookOverview ? "overview-marker" : ""}`} style={{ left: `${point.x}%`, top: `${point.y}%` }}><span>{stop.mapLabel ?? index + 1}</span>{!isRoadbookOverview && <label>{stop.name}</label>}</div>; })}
-              <div className="map-coordinates"><span>30°03′N</span><span>101°58′E</span></div>
+              {mapMarkerStops.map((stop, index) => { const point = adminReader ? sharedMapProjection.markers[index] ?? { x: 50, y: 50 } : mapRoutePaths.length > 0 ? sharedMapProjection.markers[index] : { x: 18 + (index * 29), y: 66 - (index * 17) }; return <div key={`${stop.id}-${index}`} className={`fallback-marker ${isRoadbookOverview ? "overview-marker" : ""}`} style={{ left: `${point.x}%`, top: `${point.y}%` }}><span>{stop.mapLabel ?? index + 1}</span>{!isRoadbookOverview && <label>{stop.name}</label>}</div>; })}
+              {!adminReader && <div className="map-coordinates"><span>30°03′N</span><span>101°58′E</span></div>}
               <div className="map-compass">N<br /><span>✦</span></div>
-              {isRoadbookOverview && <div className="snapshot-map-badge">{mapRoutePaths.length === days.length ? `全程 ${days.length} 天 · 路线已完整记录` : `全程 ${days.length} 天 · ${days.length - mapRoutePaths.length} 天路线未记录`}</div>}
+              {isRoadbookOverview && <div className="snapshot-map-badge">{adminReader ? `全程 ${days.length} 天 · ${mapRoutePaths.length ? "显示已记录轨迹" : "仅有停靠点坐标"}` : mapRoutePaths.length === days.length ? `全程 ${days.length} 天 · 路线已完整记录` : `全程 ${days.length} 天 · ${days.length - mapRoutePaths.length} 天路线未记录`}</div>}
               {!settings.jsKey && !readOnly && <div className="map-message"><span className="map-message-icon">⌖</span><strong>接入高德地图，查看真实路线</strong><p>当前分享页暂时无法加载高德地图底图。</p><button type="button" onClick={() => setShowSettings(true)}>去设置 Key <span>→</span></button></div>}
             </div>
             <div className="map-host" ref={mapContainer} />
@@ -2979,6 +3053,7 @@ export default function Home() {
       {showLibrary && <RoadbookLibraryModal roadbooks={roadbooks} activeRoadbookId={activeRoadbookId} onClose={() => setShowLibrary(false)} onSelect={openRoadbook} onCreate={createRoadbook} onDelete={deleteRoadbook} />}
       {showCopyRoadbook && <CopyRoadbookModal sourceTitle={activeRoadbook.title} onClose={() => setShowCopyRoadbook(false)} onSave={copyRoadbook} />}
       {showShareManager && <ShareManagerModal links={shareLinks} editableRoadbooks={roadbooks} loadState={shareHistoryState} importingShareKey={importingShareKey} renewingShareToken={renewingShareToken} repairingShareToken={repairingShareToken} onRepair={repairShareRoutes} onRenew={renewShareLink} onClose={() => setShowShareManager(false)} onRefresh={() => void refreshShareLinks()} onCopy={(link) => void copyShareLink(link)} onRevoke={(link) => void revokeShareLink(link)} onImport={importShareAsEditable} onImportAll={importAllSharesAsEditable} onOpen={openShareEditableSource} />}
+      {showAdminLibrary && authUser?.username === "admin" && !readOnly && <AdminRoadbookLibrary onClose={() => toggleAdminLibrary(false)} />}
       {showAdminUsers && <AdminUsersModal users={adminUsers} isLoading={isLoadingAdminUsers} error={adminUsersError} deletingUserId={deletingAdminUserId} onClose={() => setShowAdminUsers(false)} onRefresh={() => void loadAdminUsers()} onDelete={(user) => void deleteAdminUser(user)} />}
       {showAddPlace && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && closePlaceSearch()}><div className="modal-card add-modal"><div className="modal-head"><div><span className="eyebrow">{editingStopId ? "EDIT A PLACE" : "ADD A PLACE"}</span><h2>{editingStopId ? "修改这个地点" : "把想去的地方放进来"}</h2></div><button type="button" className="modal-close" onClick={closePlaceSearch}>×</button></div><div className="search-box"><span>⌕</span><input value={query} placeholder="搜索景点、餐厅或酒店" onChange={(event) => { setQuery(event.target.value); schedulePlaceSearch(event.target.value); }} onKeyDown={(event) => event.key === "Enter" && (event.preventDefault(), searchPlacesImmediately(event.currentTarget.value))} /><button type="button" onClick={() => searchPlacesImmediately()}>搜索</button></div><div className="search-results">{searchResults.length ? searchResults.map((result) => <button className="search-result" type="button" key={result.id} title={editingStopId ? "修改地点" : "添加地点"} aria-label={`${editingStopId ? "修改为" : "添加"}${result.name}`} onClick={() => addSearchResult(result)}><span className="result-pin">⌖</span><span><strong>{result.name}</strong><small>{formatSearchResultMeta(result)}</small></span><span className={`result-add ${editingStopId ? "edit-result-icon" : ""}`} aria-hidden="true">{editingStopId ? "✎" : "＋"}</span></button>) : <div className="empty-results"><span>⌖</span><p>{query ? "正在结合当前行程位置搜索，或按回车立即搜索" : editingStopId ? "搜索并选择新的地点" : "搜索一个地点，加入第 " + (days.findIndex((day) => day.id === selectedDayId) + 1) + " 天"}</p></div>}</div><div className="modal-foot">{editingStopId ? "选择搜索结果后会替换原地点，行程类型、出发时间和备注会保留。" : "搜索会结合当天行程位置、城市和全国结果，并优先显示名称最匹配的地点。"}</div></div></div>}
 

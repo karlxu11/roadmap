@@ -712,6 +712,29 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .admin-users-button { height: 36px; padding: 0 11px; border: 1px solid #d9def5; border-radius: 9px; background: #f5f6ff; color: var(--blue); font-size: 11px; font-weight: 700; white-space: nowrap; transition: border-color .18s ease, background .18s ease, color .18s ease; }
 .admin-users-button:hover { border-color: #b9c4f2; background: #edf0ff; color: #2948bd; }
 .admin-users-modal { width: min(820px, 100%); }
+.admin-library-trigger { white-space: nowrap; }
+.admin-library-modal {
+  width: min(660px, calc(100% - 32px));
+  max-height: 85dvh;
+  margin: auto;
+  color: var(--ink);
+}
+.admin-library-modal::backdrop { background: rgba(13, 22, 39, .38); backdrop-filter: blur(8px); }
+.admin-library-modal h2 { margin: 0; }
+.admin-library-count { margin: 6px 0 0; color: #647187; font-size: 12px; }
+.admin-library-list { display: grid; gap: 16px; max-height: 60dvh; margin-top: 20px; overflow-y: auto; }
+.admin-library-group { display: grid; gap: 6px; }
+.admin-library-group h3 { margin: 0 0 2px; color: #4d5c71; font-size: 13px; }
+.admin-library-group a { text-decoration: none; }
+.admin-library-group .roadbook-item-copy { min-width: 0; overflow-wrap: anywhere; }
+.admin-library-group .roadbook-item-arrow { flex-shrink: 0; color: var(--blue); }
+.admin-library-more { justify-self: center; }
+.admin-library-message { padding: 20px 0; margin: 0; color: #5f6d82; font-size: 13px; text-align: center; }
+.admin-library-message button { margin-left: 6px; }
+@media (max-width: 620px) {
+  .topbar:has(.admin-library-trigger) { height: auto; flex-wrap: wrap; gap: 8px; padding-block: 10px; }
+  .topbar:has(.admin-library-trigger) .top-actions { flex-wrap: wrap; }
+}
 .admin-users-head-actions { display: flex; align-items: center; gap: 9px; color: #7f8a9c; font-size: 11px; }
 .admin-users-lead { margin: 16px 0 21px; color: #738094; font-size: 12px; line-height: 1.7; }
 .admin-user-list { display: grid; gap: 10px; max-height: min(62vh, 540px); overflow: auto; padding-right: 3px; }
