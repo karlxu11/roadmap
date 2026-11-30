@@ -9,6 +9,8 @@ import { resolveHydratedRoadbooks, resolveSuccessfulSaveDuringBaselineMigration,
 import { failedRoute, nextRouteRetry, restoreRouteRetry, routeCanRun, type RouteRetry } from "./route-retry";
 import { combineRoutePaths, hasDrawableRoutePath, normalizeRoutePath, projectRoutePaths } from "./route-path";
 import { inlineShareUrl, publishShare } from "./share-url";
+import { fillMissingShareRoutes, hasDetailedSharePath, shareRouteCoverage } from "./share-routes";
+import { legCacheKey, mergeCachedLeg, planShareRoutes, routeCacheKey, sampleRoutePath, type CachedLeg } from "./prepare-share-routes";
 import { mergeShareHistory, renewalDurations, shareAvailability, shareManagementRows, type CloudShareLink, type RenewalDuration, type ShareLink } from "./share-management";
 import { normalizedStayMinutes } from "./stay-time";
 import { collectPrintLegs, preparePrintMetrics, readPrintMetrics, type PrintMetric } from "./print-metrics";
@@ -49,6 +51,16 @@ type PrintPayload = { roadbook: Roadbook; metrics: Record<string, PrintMetric> }
 type ShareHistoryState = "loading" | "ready" | "error";
 
 type SharedLegMetric = { distance?: number; duration?: number; tolls?: number };
+type RouteCoverage = ReturnType<typeof shareRouteCoverage>;
+
+function missingMapData({ missingLegs, missingPaths, missingTolls }: RouteCoverage) {
+  return [
+    missingLegs && `${missingLegs} 个路段的里程或时间`,
+    missingPaths && `${missingPaths} 天的路线轨迹`,
+    missingTolls && `${missingTolls} 个路段的高速费`,
+  ].filter(Boolean).join("、");
+}
+
 type SharedSnapshot = {
   version: 1;
   roadbook: Roadbook;
@@ -56,6 +68,9 @@ type SharedSnapshot = {
   paths?: Record<string, Array<[number, number]>>;
   createdAt: string;
 };
+
+type PartialRenewal = { token: string; scope: string; snapshot: SharedSnapshot; message: string };
+type RenewalResult = string | PartialRenewal | null;
 
 type SearchLocation = { lng?: number; lat?: number; getLng?: () => number; getLat?: () => number };
 type SearchResult = { id: string; name: string; address: string; location?: { lng: number; lat: number }; type: string; distance?: number };
@@ -141,21 +156,12 @@ function scopedStorageKey(key: string, scope = "legacy") {
   return scope === "legacy" ? key : `${key}:${scope}`;
 }
 
-type CachedLeg = { distance?: number; duration?: number; tolls?: number | null; path?: Array<[number, number]>; cachedAt: number };
 type RouteCache = { legs: Record<string, CachedLeg>; paths: Record<string, Array<[number, number]>>; errors: Record<string, RouteRetry> };
 type RouteApiPayload = { status?: string; info?: string; route?: { distance?: number; duration?: number; tolls?: number | null; path?: Array<[number, number]> } };
 type RoadbookDraftMeta = { dirty: boolean; updatedAt: number };
 
 // 高德偶尔会返回完整的距离/时长，但不返回 tolls。用 null 记录这种结果，
 // 否则每次刷新都会把同一路段误判为未缓存并再次请求。
-
-function routeCacheKey(stops: Stop[]) {
-  return stops.map((stop) => `${stop.lng.toFixed(6)},${stop.lat.toFixed(6)}`).join("|");
-}
-
-function legCacheKey(from: Stop, to: Stop) {
-  return `${from.lng.toFixed(6)},${from.lat.toFixed(6)}>${to.lng.toFixed(6)},${to.lat.toFixed(6)}|policy:0`;
-}
 
 async function mapWithConcurrency<T, R>(items: T[], limit: number, task: (item: T) => Promise<R>) {
   const results = new Array<R>(items.length);
@@ -257,12 +263,6 @@ function routePathFromResult(route?: AMapDrivingRoute) {
   }).filter((point): point is [number, number] => point !== null) ?? [];
 }
 
-function sampleRoutePath(path: Array<[number, number]>, maxPoints = 500) {
-  if (path.length <= maxPoints) return path;
-  const step = Math.max(1, Math.ceil((path.length - 1) / (maxPoints - 1)));
-  return path.filter((_, index) => index % step === 0 || index === path.length - 1);
-}
-
 class ManualRouteFailure extends Error {}
 
 async function fetchRouteLeg(stop: Stop, destination: Stop, includePath: boolean) {
@@ -320,7 +320,7 @@ async function fetchRouteLeg(stop: Stop, destination: Stop, includePath: boolean
       path: includePath ? sampleRoutePath(normalizeRoutePath(payload.route.path), ROUTE_CACHE_PATH_MAX_POINTS) : [],
       cachedAt: Date.now(),
     };
-    if (includePath && !hasDrawableRoutePath(metric.path)) return requestWithJsApi();
+    if (includePath && !hasDrawableRoutePath(metric.path)) return await requestWithJsApi() ?? metric;
     return metric;
   } catch (error) {
     if (error instanceof ManualRouteFailure) throw error;
@@ -335,7 +335,7 @@ function requestRouteLeg(stop: Stop, destination: Stop, key: string, pendingLegs
   const pending = pendingLegs.get(pendingKey);
   if (pending) return pending;
   const promise = fetchRouteLeg(stop, destination, includePath).then((metric) => {
-    if (metric) delete errors[key];
+    if (metric && (!includePath || hasDrawableRoutePath(metric.path))) delete errors[key];
     else errors[key] = failedRoute(errors[key], true);
     return metric;
   }, (error: unknown) => {
@@ -385,18 +385,6 @@ function isCloudShareReference(value: string) {
   const aliasLength = [...value].length;
   return /^[A-Za-z0-9_-]{16,64}$/.test(value) || (aliasLength >= 2 && aliasLength <= 32 && /^[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*$/u.test(value));
 }
-
-function hasDetailedSharePath(path: Array<[number, number]> | undefined, stops: Stop[]): path is Array<[number, number]> {
-  // 地点数量相同的路径是早期分享快照的直连兜底；旧版本还会把
-  // 整天的长路线截断在前 500 个点。遇到这两种旧数据时只展示已有地点。
-  const destination = stops.at(-1);
-  const finalPoint = path?.at(-1);
-  if (!path || path.length <= Math.max(stops.length, 2) || !destination || !finalPoint) return false;
-  const lngDelta = (finalPoint[0] - destination.lng) * Math.cos(destination.lat * Math.PI / 180);
-  const latDelta = finalPoint[1] - destination.lat;
-  return Math.hypot(lngDelta, latDelta) < 0.03;
-}
-
 
 function defaultRoadbook(): Roadbook {
   return {
@@ -992,6 +980,7 @@ export default function Home() {
   const [shareHistoryState, setShareHistoryState] = useState<ShareHistoryState>("ready");
   const shareHistoryRequest = useRef(0);
   const [renewingShareToken, setRenewingShareToken] = useState<string | null>(null);
+  const [repairingShareToken, setRepairingShareToken] = useState<string | null>(null);
   const [importingShareKey, setImportingShareKey] = useState<string | null>(null);
   const [showCumulativeTolls, setShowCumulativeTolls] = useState(false);
   const [editorMapMode, setEditorMapMode] = useState<"overview" | "day">("day");
@@ -1623,7 +1612,7 @@ export default function Home() {
       })).then((entries) => {
         if (cancelled) return;
         entries.forEach(({ key, metric }) => {
-          if (metric) routeCacheRef.current.legs[key] = metric;
+          if (metric) routeCacheRef.current.legs[key] = mergeCachedLeg(routeCacheRef.current.legs[key], metric);
         });
         scheduleRouteCacheSave();
         scheduleNextRetry();
@@ -1665,7 +1654,7 @@ export default function Home() {
         if (isFreshCachedLeg(routeCacheRef.current.legs[key], now) || !routeCanRun(routeCacheRef.current.errors[key], now)) continue;
         const metric = await requestRouteLeg(stop, destination, key, pendingLegsRef.current, routeCacheRef.current.errors);
         if (cancelled) return;
-        if (metric) routeCacheRef.current.legs[key] = metric;
+        if (metric) routeCacheRef.current.legs[key] = mergeCachedLeg(routeCacheRef.current.legs[key], metric);
         updatesSinceRender += 1;
         scheduleRouteCacheSave();
         if (updatesSinceRender >= 4) {
@@ -1819,23 +1808,51 @@ export default function Home() {
     }
   }
 
-  async function renewShareLink(link: ShareLink, duration: RenewalDuration): Promise<string | null> {
+  async function renewShareLink(link: ShareLink, duration: RenewalDuration, partial?: PartialRenewal): Promise<RenewalResult> {
     if (readOnly || !authReady || storageScope !== storageScopeRef.current || !link.token || link.storage !== "cloud") {
       return "请重新打开分享管理后再续期。";
     }
-    if (renewingShareToken) return "正在处理续期，请稍候。";
+    if (partial && (partial.token !== link.token || partial.scope !== storageScope)) return "请重新选择要续期的分享。";
+    if (renewingShareToken || repairingShareToken) return "正在处理分享，请稍候。";
     setRenewingShareToken(link.token);
-    const source = roadbooks.find((book) => book.id === link.roadbookId);
-    try {
-      const response = await fetch(`/api/shares?renew=${encodeURIComponent(link.token)}`, {
-        method: "POST",
+    const url = `/api/shares?renew=${encodeURIComponent(link.token)}`;
+    async function submit(snapshot?: SharedSnapshot, allowPartial = false) {
+      const response = await fetch(url, {
+        method: "POST", cache: "no-store",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify({ duration, snapshot: source ? buildShareSnapshot(source) : undefined }),
-        cache: "no-store",
+        body: JSON.stringify({ duration, prepareRoutes: true, snapshot, allowPartial }),
       });
+      const payload = await response.json() as {
+        ok?: boolean; link?: CloudShareLink; error?: string; snapshot?: SharedSnapshot; coverage?: RouteCoverage;
+      };
+      return { response, payload };
+    }
+    try {
+      let { response, payload } = partial ? await submit(partial.snapshot, true) : await submit();
+      if (!partial && response.status === 409 && (payload.error === "share_source_missing" || payload.error === "share_routes_incomplete")) {
+        if (storageScopeRef.current !== storageScope) return "账号已切换，请重新打开分享管理。";
+        let base = payload.snapshot;
+        if (payload.error === "share_source_missing") {
+          const source = roadbooks.find((book) => book.id === link.roadbookId);
+          if (!source) return "云端快照已清除，请恢复对应的原路书后再续期。";
+          base = { version: 1, roadbook: source, legs: {}, createdAt: new Date().toISOString() };
+        }
+        if (!base) return "未能读取原分享快照，请刷新后重试。";
+        const prepared = await prepareSnapshotRoutes(base);
+        if (!prepared) return "账号已切换，请重新打开分享管理。";
+        const coverage = shareRouteCoverage(prepared);
+        if (coverage.missingLegs || coverage.missingPaths) {
+          return {
+            token: link.token, scope: storageScope, snapshot: prepared,
+            message: `尚缺${missingMapData(coverage)}。可以检查地图配置后重试，或选择用现有地图续期；访客将看到这些缺项。`,
+          };
+        }
+        ({ response, payload } = await submit(prepared));
+      }
       if (response.status === 401) return "登录已过期，请重新登录。";
-      const payload = await response.json() as { ok?: boolean; link?: CloudShareLink; error?: string };
-      if (payload.error === "share_source_missing") return "云端快照已清除，且无法找到匹配的原路书。请恢复原路书后再续期。";
+      if (payload.error === "share_routes_incomplete" && payload.coverage) {
+        return `分享仍缺${missingMapData(payload.coverage)}，请刷新后重试。`;
+      }
       if (payload.error === "share_still_active") return "这条分享已经有效，请刷新分享记录查看到期日。";
       if (payload.error === "share_alias_conflict") return "原别名已关联其他分享，这条链接无法续期。";
       if (payload.error === "share_not_found") return "这条分享已被移除或不属于当前账号，请刷新分享记录。";
@@ -1852,12 +1869,44 @@ export default function Home() {
       saveLocalShareLinks(next, storageScope);
       setShareLinks(next);
       setShareHistoryState("ready");
-      flash(`原分享链接已续期至 ${new Date(confirmed.expiresAt).toLocaleDateString("zh-CN")}`);
+      const missing = payload.coverage && missingMapData(payload.coverage);
+      flash(`原分享链接已续期至 ${new Date(confirmed.expiresAt).toLocaleDateString("zh-CN")}${missing ? `，仍缺${missing}` : ""}`);
       return null;
     } catch {
       return "未能确认续期结果，请刷新分享记录后重试。";
     } finally {
       setRenewingShareToken(null);
+    }
+  }
+
+  async function repairShareRoutes(link: ShareLink) {
+    if (readOnly || !authReady || !link.token || link.storage !== "cloud" || renewingShareToken || repairingShareToken) return;
+    setRepairingShareToken(link.token);
+    try {
+      const original = await fetchShareSnapshot(link);
+      if (storageScopeRef.current !== storageScope) return;
+      if (!original) { flash("无法读取分享快照，请刷新分享记录。"); return; }
+      const before = shareRouteCoverage(original);
+      if (!missingMapData(before)) { flash("这个分享的地图数据已完整。"); return; }
+      const prepared = await prepareSnapshotRoutes(original);
+      if (!prepared) return;
+      const after = shareRouteCoverage(prepared);
+      if (fillMissingShareRoutes(original, prepared) === original) {
+        flash(`暂未补齐${missingMapData(after)}，请检查高德地图配置或稍后重试。`);
+        return;
+      }
+      const response = await fetch(`/api/shares?token=${encodeURIComponent(link.token)}&repairRoutes=1`, {
+        method: "PATCH", cache: "no-store", headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify(prepared),
+      });
+      const result = await response.json() as { ok?: boolean; coverage?: RouteCoverage };
+      if (!response.ok || !result.ok || !result.coverage) throw new Error("repair_failed");
+      const missing = missingMapData(result.coverage);
+      flash(missing ? `已更新原分享的地图，仍缺${missing}。` : "已补全原分享链接的地图数据。");
+    } catch {
+      flash("地图补全未完成，请刷新分享记录后重试。");
+    } finally {
+      setRepairingShareToken(null);
     }
   }
 
@@ -2475,11 +2524,7 @@ export default function Home() {
         requestLeg: async ({ from, to, key }) => {
           if (isRoutePlaceholder(from) || isRoutePlaceholder(to)) return null;
           const metric = await requestRouteLeg(from, to, key, pendingLegsRef.current, cache.errors);
-          if (metric) {
-            const existing = cache.legs[key];
-            // 打印只请求指标，保留同时完成的地图请求已写入的有效轨迹。
-            cache.legs[key] = { ...metric, path: isFreshCachedLeg(existing, Date.now(), true) ? existing.path : metric.path };
-          }
+          if (metric) cache.legs[key] = mergeCachedLeg(cache.legs[key], metric);
           return metric;
         },
       });
@@ -2512,59 +2557,43 @@ export default function Home() {
     }
   }
 
-  function buildSharePaths(roadbook: Roadbook) {
-    return Object.fromEntries(roadbook.days.flatMap((day) => {
-      if (day.stops.length < 2) return [];
-      const path = combineRoutePaths(day.stops.slice(0, -1).map((stop, index) => routeCacheRef.current.legs[legCacheKey(stop, day.stops[index + 1])]?.path));
-      // 总览中不能把未计算的路线伪装成直线：这会让跨省行程看起来像断裂或走错路。
-      // 分享前会优先补齐轨迹；仍失败的天数只显示地点和缺失状态。
-      if (path.length < 2) return [];
-      const key = routeCacheKey(day.stops);
-      return [[key, sampleRoutePath(path)]];
-    }));
+  function routesFromCache(snapshot: SharedSnapshot, cache: RouteCache) {
+    return planShareRoutes(snapshot.roadbook.days, snapshot, (key) => {
+      const leg = cache.legs[key];
+      return isFreshCachedLeg(leg) ? leg : undefined;
+    }, cache.paths);
   }
 
-  async function prepareShareData(roadbook: Roadbook) {
-    const allLegs = roadbook.days.flatMap((day) => day.stops.slice(0, -1).map((stop, index) => ({
-      stop,
-      destination: day.stops[index + 1],
-      key: legCacheKey(stop, day.stops[index + 1]),
-    })));
-    const now = Date.now();
-    const uniqueLegs = [...new Map(allLegs.map((leg) => [leg.key, leg])).values()];
-    const missingLegs = uniqueLegs.filter(({ key, stop, destination }) => {
-      if (isRoutePlaceholder(stop) || isRoutePlaceholder(destination)) return false;
-      const cached = routeCacheRef.current.legs[key];
-      return !isFreshCachedLeg(cached, now, true);
-    });
-    const entries = await mapWithConcurrency(missingLegs, ROUTE_REQUEST_CONCURRENCY, async ({ stop, destination, key }) => ({
-      key,
-      metric: await requestRouteLeg(stop, destination, key, pendingLegsRef.current, routeCacheRef.current.errors, true),
-    }));
-    entries.forEach(({ key, metric }) => {
-      if (metric) routeCacheRef.current.legs[key] = metric;
-    });
-    if (entries.length) {
-      saveRouteCache(routeCacheRef.current, storageScope);
-      setRouteCacheLegs({ ...routeCacheRef.current.legs });
+  async function prepareSnapshotRoutes(snapshot: SharedSnapshot): Promise<SharedSnapshot | null> {
+    const cache = routeCacheRef.current;
+    const scope = storageScope;
+    const current = () => cache === routeCacheRef.current && scope === storageScopeRef.current;
+    const recorded = fillMissingShareRoutes(snapshot, snapshot);
+    const initial = routesFromCache(recorded, cache);
+    if (initial.requests.length) {
+      let serviceUnavailable = false;
+      await mapWithConcurrency(initial.requests, ROUTE_REQUEST_CONCURRENCY, async ({ from, to, key, includePath }) => {
+        if (serviceUnavailable || !current() || !routeCanRun(cache.errors[key], Date.now())) return;
+        const metric = await requestRouteLeg(from, to, key, pendingLegsRef.current, cache.errors, includePath);
+        if (!metric && cache.errors[key]?.retryable === false) serviceUnavailable = true;
+        if (metric && current()) {
+          cache.legs[key] = mergeCachedLeg(cache.legs[key], metric);
+        }
+      });
+      if (!current()) return null;
+      saveRouteCache(cache, scope);
+      setRouteCacheLegs({ ...cache.legs });
       setRouteCacheVersion((version) => version + 1);
     }
-    const incompleteLegs = allLegs.filter(({ key }) => !isFreshCachedLeg(routeCacheRef.current.legs[key], Date.now(), true));
-    return incompleteLegs.length;
+    if (!current()) return null;
+    const { legs, paths } = initial.requests.length ? routesFromCache(recorded, cache) : initial;
+    return { ...snapshot, legs, paths };
   }
 
-  function buildShareSnapshot(roadbook: Roadbook) {
-    const legs = Object.fromEntries(roadbook.days.flatMap((day) => day.stops.slice(0, -1).map((stop, index) => {
-      const metric = routeCacheRef.current.legs[legCacheKey(stop, day.stops[index + 1])];
-      return isFreshCachedLeg(metric) ? [[stop.id, { distance: metric.distance, duration: metric.duration, tolls: typeof metric.tolls === "number" ? metric.tolls : undefined }]] : [];
-    })));
-    return {
-      version: 1 as const,
-      roadbook,
-      legs,
-      paths: buildSharePaths(roadbook),
-      createdAt: new Date().toISOString(),
-    } satisfies SharedSnapshot;
+  function buildShareSnapshot(roadbook: Roadbook): SharedSnapshot {
+    const draft = { version: 1 as const, roadbook, legs: {}, createdAt: new Date().toISOString() };
+    const { legs, paths } = routesFromCache(draft, routeCacheRef.current);
+    return { ...draft, legs, paths };
   }
 
   function syncBrowserShareSnapshots(roadbook: Roadbook, snapshot: SharedSnapshot) {
@@ -2597,8 +2626,9 @@ export default function Home() {
     ));
     if (!links.length) return localNotice;
 
-    await prepareShareData(roadbook);
-    const body = JSON.stringify(buildShareSnapshot(roadbook));
+    const prepared = await prepareSnapshotRoutes(snapshot);
+    if (!prepared) return localNotice;
+    const body = JSON.stringify(prepared);
     const results = await mapWithConcurrency(links, ROUTE_REQUEST_CONCURRENCY, async (link) => {
       try {
         const response = await fetch(`/api/shares?token=${encodeURIComponent(link.token)}`, {
@@ -2633,8 +2663,9 @@ export default function Home() {
     setIsPreparingShare(true);
     try {
       // 先复用本地缓存，仅为缺少轨迹的路段补拉高德路径，保证分享页不会退化为地点直连线。
-      const missingCount = await prepareShareData(activeRoadbook);
-      const snapshot = buildShareSnapshot(activeRoadbook);
+      const snapshot = await prepareSnapshotRoutes(buildShareSnapshot(activeRoadbook));
+      if (!snapshot) return;
+      const missing = missingMapData(shareRouteCoverage(snapshot));
       let shareUrl = "";
       let shareToken = "";
       let shareAlias = "";
@@ -2680,7 +2711,7 @@ export default function Home() {
       try {
         await navigator.clipboard.writeText(shareUrl);
         const localOnlyNotice = !shareToken ? "；云端分享未创建，此设备链接不支持别名" : "";
-        flash(missingCount ? `分享链接已复制，${missingCount} 条路线暂未能获取${localOnlyNotice}` : `分享链接已复制，可直接粘贴发送${localOnlyNotice}`);
+        flash(missing ? `分享链接已复制，仍缺${missing}${localOnlyNotice}` : `分享链接已复制，可直接粘贴发送${localOnlyNotice}`);
       } catch {
         flash("复制失败，请检查浏览器剪贴板权限");
       }
@@ -2796,7 +2827,7 @@ export default function Home() {
           </div>
         </div>
         <div className="top-actions">
-          {readOnly ? <><div className="share-mode-label"><span>分享路书</span><small>路径 · 费用 · 时间已记录</small></div><span className="route-connection-status"><span className={`route-status-dot ${mapReady ? "connected" : ""}`} />{routeConnectionLabel}</span></> : <><button className="library-button" type="button" onClick={() => setShowLibrary(true)}>☷ 我的路书 <span>{roadbooks.length}</span></button><button className="share-manager-button" type="button" disabled={!authReady || storageStatus === "loading"} onClick={openShareManager}>↗ 分享管理</button>{authUser?.username === "admin" && <button className="admin-users-button" type="button" onClick={openAdminUsers}>用户管理</button>}<div className="top-system-status"><button className="sync-status" type="button" onClick={saveTrip}><span className="status-dot" />{storageStatusLabel}</button><span className="route-connection-status"><span className={`route-status-dot ${mapReady ? "connected" : ""}`} />{routeConnectionLabel}</span></div><button className="map-settings-button" type="button" onClick={() => setShowSettings(true)}>配置地图</button><button className="new-roadbook-button" type="button" onClick={() => setShowLibrary(true)}>＋ 新路书</button><button className="avatar" type="button" onClick={logoutAccount} aria-label={authUser ? `退出 ${authUser.username}` : "用户菜单"} title={authUser ? `当前账号：${authUser.username}，点击退出` : undefined}>{authUser?.username.slice(0, 1).toUpperCase() ?? "Y"}</button></>}
+          {readOnly ? <><div className="share-mode-label"><span>分享路书</span><small>路径、费用和时间以快照为准</small></div><span className="route-connection-status"><span className={`route-status-dot ${mapReady ? "connected" : ""}`} />{routeConnectionLabel}</span></> : <><button className="library-button" type="button" onClick={() => setShowLibrary(true)}>☷ 我的路书 <span>{roadbooks.length}</span></button><button className="share-manager-button" type="button" disabled={!authReady || storageStatus === "loading"} onClick={openShareManager}>↗ 分享管理</button>{authUser?.username === "admin" && <button className="admin-users-button" type="button" onClick={openAdminUsers}>用户管理</button>}<div className="top-system-status"><button className="sync-status" type="button" onClick={saveTrip}><span className="status-dot" />{storageStatusLabel}</button><span className="route-connection-status"><span className={`route-status-dot ${mapReady ? "connected" : ""}`} />{routeConnectionLabel}</span></div><button className="map-settings-button" type="button" onClick={() => setShowSettings(true)}>配置地图</button><button className="new-roadbook-button" type="button" onClick={() => setShowLibrary(true)}>＋ 新路书</button><button className="avatar" type="button" onClick={logoutAccount} aria-label={authUser ? `退出 ${authUser.username}` : "用户菜单"} title={authUser ? `当前账号：${authUser.username}，点击退出` : undefined}>{authUser?.username.slice(0, 1).toUpperCase() ?? "Y"}</button></>}
         </div>
       </header>
       {showBaselineMigration && !readOnly && (
@@ -2948,7 +2979,7 @@ export default function Home() {
 
       {showLibrary && <RoadbookLibraryModal roadbooks={roadbooks} activeRoadbookId={activeRoadbookId} onClose={() => setShowLibrary(false)} onSelect={openRoadbook} onCreate={createRoadbook} onDelete={deleteRoadbook} />}
       {showCopyRoadbook && <CopyRoadbookModal sourceTitle={activeRoadbook.title} onClose={() => setShowCopyRoadbook(false)} onSave={copyRoadbook} />}
-      {showShareManager && <ShareManagerModal links={shareLinks} editableRoadbooks={roadbooks} loadState={shareHistoryState} importingShareKey={importingShareKey} renewingShareToken={renewingShareToken} onRenew={renewShareLink} onClose={() => setShowShareManager(false)} onRefresh={() => void refreshShareLinks()} onCopy={(link) => void copyShareLink(link)} onRevoke={(link) => void revokeShareLink(link)} onImport={importShareAsEditable} onImportAll={importAllSharesAsEditable} onOpen={openShareEditableSource} />}
+      {showShareManager && <ShareManagerModal links={shareLinks} editableRoadbooks={roadbooks} loadState={shareHistoryState} importingShareKey={importingShareKey} renewingShareToken={renewingShareToken} repairingShareToken={repairingShareToken} onRepair={repairShareRoutes} onRenew={renewShareLink} onClose={() => setShowShareManager(false)} onRefresh={() => void refreshShareLinks()} onCopy={(link) => void copyShareLink(link)} onRevoke={(link) => void revokeShareLink(link)} onImport={importShareAsEditable} onImportAll={importAllSharesAsEditable} onOpen={openShareEditableSource} />}
       {showAdminUsers && <AdminUsersModal users={adminUsers} isLoading={isLoadingAdminUsers} error={adminUsersError} deletingUserId={deletingAdminUserId} onClose={() => setShowAdminUsers(false)} onRefresh={() => void loadAdminUsers()} onDelete={(user) => void deleteAdminUser(user)} />}
       {showAddPlace && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && closePlaceSearch()}><div className="modal-card add-modal"><div className="modal-head"><div><span className="eyebrow">{editingStopId ? "EDIT A PLACE" : "ADD A PLACE"}</span><h2>{editingStopId ? "修改这个地点" : "把想去的地方放进来"}</h2></div><button type="button" className="modal-close" onClick={closePlaceSearch}>×</button></div><div className="search-box"><span>⌕</span><input value={query} placeholder="搜索景点、餐厅或酒店" onChange={(event) => { setQuery(event.target.value); schedulePlaceSearch(event.target.value); }} onKeyDown={(event) => event.key === "Enter" && (event.preventDefault(), searchPlacesImmediately(event.currentTarget.value))} /><button type="button" onClick={() => searchPlacesImmediately()}>搜索</button></div><div className="search-results">{searchResults.length ? searchResults.map((result) => <button className="search-result" type="button" key={result.id} title={editingStopId ? "修改地点" : "添加地点"} aria-label={`${editingStopId ? "修改为" : "添加"}${result.name}`} onClick={() => addSearchResult(result)}><span className="result-pin">⌖</span><span><strong>{result.name}</strong><small>{formatSearchResultMeta(result)}</small></span><span className={`result-add ${editingStopId ? "edit-result-icon" : ""}`} aria-hidden="true">{editingStopId ? "✎" : "＋"}</span></button>) : <div className="empty-results"><span>⌖</span><p>{query ? "正在结合当前行程位置搜索，或按回车立即搜索" : editingStopId ? "搜索并选择新的地点" : "搜索一个地点，加入第 " + (days.findIndex((day) => day.id === selectedDayId) + 1) + " 天"}</p></div>}</div><div className="modal-foot">{editingStopId ? "选择搜索结果后会替换原地点，行程类型、出发时间和备注会保留。" : "搜索会结合当天行程位置、城市和全国结果，并优先显示名称最匹配的地点。"}</div></div></div>}
 
@@ -3013,13 +3044,13 @@ function CopyRoadbookModal({ sourceTitle, onClose, onSave }: { sourceTitle: stri
   return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}><div className="modal-card copy-roadbook-modal" role="dialog" aria-modal="true" aria-labelledby="copy-roadbook-title"><div className="modal-head"><div><span className="eyebrow">COPY ROADBOOK</span><h2 id="copy-roadbook-title">复制当前路书</h2></div><button type="button" className="modal-close" onClick={onClose} aria-label="关闭">×</button></div><p>将复制所有天数、地点、备注和行程设置。路线会复用当前缓存，不会重新请求高德。</p><label>副本名称<input autoFocus value={title} maxLength={80} onChange={(event) => setTitle(event.target.value)} onKeyDown={(event) => event.key === "Enter" && onSave(title)} /></label><div className="modal-actions"><button className="ghost-button" type="button" onClick={onClose}>取消</button><button className="primary-button" type="button" onClick={() => onSave(title)}>保存并创建 <span>→</span></button></div></div></div>;
 }
 
-function ShareManagerModal({ links, editableRoadbooks, loadState, importingShareKey, renewingShareToken, onRenew, onClose, onRefresh, onCopy, onRevoke, onImport, onImportAll, onOpen }: {
+function ShareManagerModal({ links, editableRoadbooks, loadState, importingShareKey, renewingShareToken, repairingShareToken, onRepair, onRenew, onClose, onRefresh, onCopy, onRevoke, onImport, onImportAll, onOpen }: {
   links: ShareLink[];
   editableRoadbooks: Roadbook[];
   loadState: ShareHistoryState;
   importingShareKey: string | null;
-  renewingShareToken: string | null;
-  onRenew: (link: ShareLink, duration: RenewalDuration) => Promise<string | null>;
+  renewingShareToken: string | null; repairingShareToken: string | null; onRepair: (link: ShareLink) => void;
+  onRenew: (link: ShareLink, duration: RenewalDuration, partial?: PartialRenewal) => Promise<RenewalResult>;
   onClose: () => void;
   onRefresh: () => void;
   onCopy: (link: ShareLink) => void;
@@ -3031,7 +3062,18 @@ function ShareManagerModal({ links, editableRoadbooks, loadState, importingShare
   const [renewalToken, setRenewalToken] = useState<string | null>(null);
   const [duration, setDuration] = useState<RenewalDuration>("30d");
   const [renewalError, setRenewalError] = useState("");
-  const isRenewing = renewingShareToken !== null;
+  const [partialRenewal, setPartialRenewal] = useState<PartialRenewal | null>(null);
+  async function confirmRenewal(link: ShareLink, partial?: PartialRenewal) {
+    setRenewalError("");
+    if (!partial) setPartialRenewal(null);
+    const result = await onRenew(link, duration, partial);
+    if (typeof result === "string") setRenewalError(result);
+    else if (result) {
+      setPartialRenewal(result);
+      setRenewalError(result.message);
+    } else setRenewalToken(null);
+  }
+  const isRenewing = renewingShareToken !== null || repairingShareToken !== null;
   const rows = shareManagementRows(links, editableRoadbooks);
   const pendingImportCount = rows.filter((row) => row.needsImport).length;
   const availableCount = rows.filter((row) => row.availability === "available").length;
@@ -3086,17 +3128,16 @@ function ShareManagerModal({ links, editableRoadbooks, loadState, importingShare
                 setRenewalToken(selectingRenewal ? null : link.token!);
                 setDuration("30d");
                 setRenewalError("");
+                setPartialRenewal(null);
               }}>续期</button>}
+              {available && link.storage === "cloud" && link.renewal && <button type="button" disabled={isRenewing || isImporting || loadState !== "ready"} onClick={() => onRepair(link)}>{repairingShareToken === link.token ? "补全中…" : "补全地图"}</button>}
               {available && <button type="button" onClick={() => onCopy(link)}>复制</button>}
               <button className={link.storage === "cloud" && available ? "danger" : "muted"} type="button" disabled={isRenewing} onClick={() => onRevoke(link)}>{link.storage === "cloud" && available ? "失效" : "移除"}</button>
             </div>
             {selectingRenewal && <form className="share-renewal" onSubmit={async (event) => {
               event.preventDefault();
               if (isRenewing || isImporting || loadState !== "ready") return;
-              setRenewalError("");
-              const error = await onRenew(link, duration);
-              if (error) setRenewalError(error);
-              else setRenewalToken(null);
+              await confirmRenewal(link);
             }}>
               <fieldset disabled={isRenewing}>
                 <legend>续期期限（从现在起）</legend>
@@ -3105,12 +3146,13 @@ function ShareManagerModal({ links, editableRoadbooks, loadState, importingShare
                   {label}
                 </label>)}
               </fieldset>
-              <p>续期后，持有原链接的人可再次查看云端快照。{renewalSource
+              <p>续期时会补齐可导航路段的里程、时间和轨迹，原链接可以继续使用。{renewalSource
                 ? `若快照已清除，将分享《${renewalSource.title}》在本机的当前版本，含尚未同步的编辑。`
                 : "当前库中没有对应的原路书，只有云端仍保留快照时才能续期。"}</p>
               {renewalError && <p className="share-renewal-error" role="alert">{renewalError}</p>}
               <div className="share-link-actions">
                 <button type="button" disabled={isRenewing} onClick={() => setRenewalToken(null)}>取消</button>
+                {partialRenewal && partialRenewal.token === link.token && <button type="button" disabled={isRenewing || isImporting || loadState !== "ready"} onClick={() => void confirmRenewal(link, partialRenewal)}>用现有地图续期</button>}
                 <button className="import-share" type="submit" disabled={isRenewing || isImporting || loadState !== "ready"}>{isRenewing ? "续期中…" : "确认续期"}</button>
               </div>
             </form>}

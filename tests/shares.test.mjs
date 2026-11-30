@@ -559,3 +559,146 @@ test("a save started before expiry cannot replace the renewed snapshot or shorte
   assert.equal(listed.expiresAt, link.expiresAt);
   assert.equal(listed.roadbookTitle, renewedSnapshot.roadbook.title);
 });
+
+function mapFixture(title, ids = ["from", "to"]) {
+  const stops = [{ id: ids[0], lng: 114, lat: 23 }, { id: ids[1], lng: 106, lat: 30 }];
+  const key = stops.map((stop) => stop.lng.toFixed(6) + "," + stop.lat.toFixed(6)).join("|");
+  return { ...trip("trip", title), roadbook: { id: "trip", title, days: [{ stops }] },
+    legs: { [ids[0]]: { distance: 600, duration: 120, tolls: 0 } }, paths: { [key]: [[114, 23], [110, 26], [106, 30]] } };
+}
+
+test("renewal preflights incomplete maps and fills the historical itinerary from the matching route only", async () => {
+  const { kv, aliases, renew, writes } = setup();
+  const old = expiredLegacy({ ownerId: "alice" });
+  const retained = { ...mapFixture("保留原行程"), legs: { from: { distance: 330 } }, paths: {} };
+  await kv.put("roadbook-shares:index", JSON.stringify([old]));
+  await kv.put("roadbook-share-content:alice:" + old.token, JSON.stringify(retained));
+  writes.length = 0;
+  const preflight = await renew("alice", old.token, { duration: "3m", prepareRoutes: true });
+  const payload = await preflight.json();
+  assert.equal(preflight.status, 409);
+  assert.equal(payload.error, "share_routes_incomplete");
+  assert.deepEqual(payload.coverage, { missingLegs: 1, missingPaths: 1, missingTolls: 1 });
+  assert.deepEqual(payload.snapshot, retained);
+  assert.deepEqual(writes, []);
+  assert.equal((await readPublicShare(kv, old.token, aliases)).status, 404);
+  assert.equal((await renew("bob", old.token, { duration: "3m", prepareRoutes: true })).status, 404);
+
+  const donor = mapFixture("已修改草稿", ["copied-1", "copied-2"]);
+  const wrong = structuredClone(donor);
+  wrong.roadbook.days[0].stops.reverse();
+  assert.equal((await renew("alice", old.token, { duration: "3m", snapshot: wrong })).status, 409);
+  const response = await renew("alice", old.token, { duration: "3m", snapshot: donor });
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).coverage, { missingLegs: 0, missingPaths: 0, missingTolls: 0 });
+  const { snapshot } = await (await readPublicShare(kv, old.alias, aliases)).json();
+  assert.deepEqual(snapshot.roadbook, retained.roadbook);
+  assert.equal(snapshot.createdAt, retained.createdAt);
+  assert.deepEqual(snapshot.legs, { from: { distance: 330, duration: 120, tolls: 0 } });
+  assert.deepEqual(snapshot.paths, donor.paths);
+});
+
+test("unknown tolls prompt one enrichment attempt and remain unknown if the provider omits them", async () => {
+  const { kv, renew } = setup();
+  const old = expiredLegacy({ ownerId: "alice" });
+  const data = mapFixture("没有收费估算");
+  delete data.legs.from.tolls;
+  await kv.put("roadbook-shares:index", JSON.stringify([old]));
+  await kv.put("roadbook-share-content:alice:" + old.token, JSON.stringify(data));
+  assert.equal((await renew("alice", old.token, { duration: "3m", prepareRoutes: true })).status, 409);
+  const response = await renew("alice", old.token, { duration: "3m", prepareRoutes: true, snapshot: data });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).coverage.missingTolls, 1);
+  const { snapshot } = await (await readPublicShare(kv, old.token)).json();
+  assert.equal(Object.hasOwn(snapshot.legs.from, "tolls"), false);
+});
+
+test("map-only repair is owner scoped and cannot replace the itinerary or extend access", async () => {
+  const { kv, rows, call, renew, writes } = setup();
+  const old = expiredLegacy({ ownerId: "alice" });
+  await kv.put("roadbook-shares:index", JSON.stringify([old]));
+  const data = mapFixture("原有路线"), donor = mapFixture("不同标题", ["copied-1", "copied-2"]);
+  const published = await renew("alice", old.token, { duration: "30d", snapshot: data });
+  const { link } = await published.json();
+  const contentKey = "roadbook-share-content:alice:" + old.token + ":r" + link.renewal.at;
+  const originalAccess = structuredClone(rows.get("roadbook-share:" + old.token));
+  // Existing shares renewed by the old build have an otherwise valid snapshot with holes.
+  const prior = { ...data, legs: { from: { tolls: 40 } }, paths: {} };
+  const metadata = rows.get(contentKey);
+  await kv.put(contentKey, JSON.stringify(prior), { metadata: metadata.metadata, expiration: metadata.expiration });
+  writes.length = 0;
+  const patch = (owner, body) => call(owner, "PATCH", old.token, body, { repairRoutes: "1" });
+  assert.equal((await patch("bob", donor)).status, 404);
+  assert.equal((await call("alice", "PUT", old.token, donor, { repairRoutes: "1" })).status, 405);
+  assert.equal((await call("alice", "PATCH", old.token, donor)).status, 405);
+  assert.deepEqual(writes, []);
+  assert.equal((await patch("alice", donor)).status, 200);
+  const { snapshot } = await (await readPublicShare(kv, old.token)).json();
+  assert.deepEqual(snapshot.roadbook, data.roadbook);
+  assert.equal(snapshot.createdAt, data.createdAt);
+  assert.deepEqual(snapshot.legs, { from: { distance: 600, duration: 120, tolls: 40 } });
+  assert.deepEqual(snapshot.paths, data.paths);
+  assert.deepEqual(rows.get("roadbook-share:" + old.token), originalAccess);
+  assert.deepEqual(writes, [contentKey]);
+  assert.equal((await patch("alice", donor)).status, 200);
+  assert.deepEqual(writes, [contentKey]);
+
+  // Saving elsewhere with an empty route cache preserves the recorded maps.
+  const edited = { ...prior, roadbook: { ...prior.roadbook, title: "新标题" }, paths: {} };
+  assert.equal((await call("alice", "PUT", old.token, edited)).status, 200);
+  const updated = (await (await readPublicShare(kv, old.token)).json()).snapshot;
+  assert.equal(updated.roadbook.title, "新标题");
+  assert.deepEqual(updated.legs, snapshot.legs);
+  assert.deepEqual(updated.paths, snapshot.paths);
+});
+
+test("a repair prepared against an old itinerary cannot undo a simultaneous roadbook save", { timeout: 5000 }, async () => {
+  const { kv, renew, call } = setup();
+  const old = expiredLegacy({ ownerId: "alice" });
+  const data = mapFixture("before");
+  await kv.put("roadbook-shares:index", JSON.stringify([old]));
+  assert.equal((await renew("alice", old.token, { duration: "30d", snapshot: data })).status, 200);
+  const edited = structuredClone(data);
+  edited.roadbook.title = "after";
+  edited.roadbook.days[0].stops[1].lng = 120;
+  edited.legs = {};
+  edited.paths = {};
+  const put = kv.put;
+  const started = Promise.withResolvers(), resume = Promise.withResolvers();
+  kv.put = async (key, value, options) => {
+    if (value === JSON.stringify(edited)) { started.resolve(); await resume.promise; }
+    return put(key, value, options);
+  };
+  const save = call("alice", "PUT", old.token, edited);
+  await started.promise;
+  const repair = call("alice", "PATCH", old.token, data, { repairRoutes: "1" });
+  await new Promise((resolve) => setImmediate(resolve));
+  resume.resolve();
+  assert.equal((await save).status, 200);
+  const result = await repair;
+  assert.equal(result.status, 200);
+  assert.deepEqual((await result.json()).coverage, { missingLegs: 1, missingPaths: 1, missingTolls: 1 });
+  assert.deepEqual((await (await readPublicShare(kv, old.token)).json()).snapshot, edited);
+});
+
+test("a partially mapped itinerary requires explicit confirmation after the missing routes are reported", async () => {
+  const { kv, renew, writes } = setup();
+  const old = expiredLegacy({ ownerId: "alice" });
+  const partial = { ...mapFixture("保留旧计划"), paths: {}, legs: { from: { distance: 15 } } };
+  await kv.put("roadbook-shares:index", JSON.stringify([old]));
+  await kv.put("roadbook-share-content:alice:" + old.token, JSON.stringify(partial));
+  writes.length = 0;
+  for (const body of [
+    { duration: "30d", snapshot: partial },
+    { duration: "30d", prepareRoutes: true, snapshot: partial },
+    { duration: "30d", prepareRoutes: true, allowPartial: true },
+    { duration: "30d", prepareRoutes: true, allowPartial: true, snapshot: trip("unrelated", "other") },
+  ]) {
+    assert.equal((await renew("alice", old.token, body)).status, 409);
+  }
+  assert.deepEqual(writes, []);
+  const res = await renew("alice", old.token, { duration: "30d", prepareRoutes: true, allowPartial: true, snapshot: partial });
+  assert.equal(res.status, 200);
+  assert.deepEqual((await res.json()).coverage, { missingLegs: 1, missingPaths: 1, missingTolls: 1 });
+  assert.deepEqual((await (await readPublicShare(kv, old.token)).json()).snapshot, partial);
+});

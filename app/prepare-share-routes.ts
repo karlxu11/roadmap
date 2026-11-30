@@ -1,0 +1,81 @@
+import { combineRoutePaths, hasDrawableRoutePath, type RoutePathPoint } from "./route-path.ts";
+import { hasDetailedSharePath, isNavigableShareStop } from "./share-routes.ts";
+
+type RouteStop = { id: string; lng: number; lat: number };
+type MapMetric = { distance?: number; duration?: number; tolls?: number };
+type CachedRoute = Omit<MapMetric, "tolls"> & { tolls?: number | null; path?: RoutePathPoint[] };
+export type CachedLeg = CachedRoute & { cachedAt: number };
+
+export function mergeCachedLeg(previous: CachedLeg | undefined, next: CachedLeg): CachedLeg {
+  if (!previous) return next;
+  return { ...next, path: hasDrawableRoutePath(next.path) ? next.path : previous.path,
+    tolls: next.tolls ?? previous.tolls ?? null };
+}
+
+type SnapshotRoutes = { legs: Record<string, MapMetric>; paths?: Record<string, RoutePathPoint[]> };
+
+export function routeCacheKey(stops: RouteStop[]) {
+  return stops.map((stop) => `${stop.lng.toFixed(6)},${stop.lat.toFixed(6)}`).join("|");
+}
+
+export function legCacheKey(from: RouteStop, to: RouteStop) {
+  return `${from.lng.toFixed(6)},${from.lat.toFixed(6)}>${to.lng.toFixed(6)},${to.lat.toFixed(6)}|policy:0`;
+}
+
+export function sampleRoutePath(path: RoutePathPoint[], maxPoints = 500) {
+  if (path.length <= maxPoints) return path;
+  const step = Math.max(1, Math.ceil((path.length - 1) / (maxPoints - 1)));
+  return path.filter((_, index) => index % step === 0 || index === path.length - 1);
+}
+
+function usable(value: number | undefined | null): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+// The snapshot and the stop list describe the same itinerary. The local cache
+// is keyed by coordinates, so an edited destination cannot reuse its old leg.
+export function planShareRoutes<T extends RouteStop>(
+  days: { stops: T[] }[], recorded: SnapshotRoutes, readLeg: (key: string) => CachedRoute | undefined,
+  cachedPaths: Record<string, RoutePathPoint[]>,
+) {
+  const legs = { ...recorded.legs };
+  const paths = { ...recorded.paths };
+  const requests = new Map<string, { from: T; to: T; key: string; includePath: boolean }>();
+  for (const { stops } of days) {
+    if (stops.length < 2) continue;
+    const navigableDay = stops.every(isNavigableShareStop);
+    const dayKey = navigableDay ? routeCacheKey(stops) : "";
+    let dayPath = paths[dayKey];
+    if (navigableDay && !hasDetailedSharePath(dayPath, stops)) {
+      const cached = cachedPaths[dayKey];
+      dayPath = hasDetailedSharePath(cached, stops) ? cached : sampleRoutePath(combineRoutePaths(
+        stops.slice(0, -1).map((stop, index) => {
+          const to = stops[index + 1];
+          const segment = readLeg(legCacheKey(stop, to))?.path;
+          return hasDetailedSharePath(segment, [stop, to]) ? segment : undefined;
+        }),
+      ));
+    }
+    const hasDayPath = navigableDay && hasDetailedSharePath(dayPath, stops);
+    if (hasDayPath) paths[dayKey] = dayPath;
+    for (let i = 1; i < stops.length; i++) {
+      const from = stops[i - 1], to = stops[i];
+      if (!isNavigableShareStop(from) || !isNavigableShareStop(to)) continue;
+      const key = legCacheKey(from, to);
+      const prior = recorded.legs[from.id];
+      const cached = readLeg(key);
+      const distance = usable(prior?.distance) ? prior.distance : cached?.distance;
+      const duration = usable(prior?.duration) ? prior.duration : cached?.duration;
+      const tolls = usable(prior?.tolls) ? prior.tolls : cached?.tolls;
+      if (usable(distance) || usable(duration) || usable(tolls)) {
+        legs[from.id] = { ...prior, distance, duration, tolls: usable(tolls) ? tolls : undefined };
+      }
+      const includePath = navigableDay && !hasDayPath && !hasDetailedSharePath(cached?.path, [from, to]);
+      // null records a provider response that explicitly had no toll data.
+      if (includePath || !usable(distance) || !usable(duration) || (!usable(tolls) && cached?.tolls !== null)) {
+        requests.set(key, { from, to, key, includePath: includePath || !!requests.get(key)?.includePath });
+      }
+    }
+  }
+  return { legs, paths, requests: [...requests.values()] };
+}

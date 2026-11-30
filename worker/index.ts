@@ -599,7 +599,7 @@ const worker = {
 
     // A public token lets visitors read; restoring an expired token requires
     // a management session, or the legacy installation's site password.
-    if (url.pathname === "/api/shares" && request.method === "POST" && url.searchParams.has("renew")
+    if (url.pathname === "/api/shares" && ((request.method === "POST" && url.searchParams.has("renew")) || request.method === "PATCH")
         && (accountMode ? !currentUser : !configuredPassword || !await isAuthorized(request, configuredPassword))) {
       return Response.json({ ok: false, error: "unauthorized" }, { status: 401, headers: { "Cache-Control": "no-store" } });
     }
@@ -744,7 +744,7 @@ const worker = {
 
     if (!accountMode && configuredPassword && !isPublicAssetPath(url.pathname) && !(url.pathname === "/api/amap-config" && request.method === "GET") && !await canOpenSharePage() && !await isAuthorized(request, configuredPassword)) return passwordPage();
 
-    if (url.pathname === "/api/shares" && ["GET", "POST", "PUT", "DELETE"].includes(request.method)) {
+    if (url.pathname === "/api/shares" && ["GET", "POST", "PUT", "PATCH", "DELETE"].includes(request.method)) {
       return manageShares(request, env.ROADBOOK_KV, currentUser?.id, env.SHARE_ALIASES);
     }
 

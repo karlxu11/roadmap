@@ -10,6 +10,7 @@ export type ShareLink = {
   unavailable?: boolean;
   storage: "cloud" | "browser";
   renewalConfirmedAt?: number;
+  renewal?: { at: number; duration: RenewalDuration };
 };
 
 export const renewalDurations = { "30d": "30 天", "3m": "3 个月", "6m": "6 个月", "1y": "1 年" } as const;
