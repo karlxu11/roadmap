@@ -53,3 +53,20 @@ export function projectRoutePaths(paths: RoutePathPoint[][], markerStops: { lng:
   });
   return { lines, markers: markerStops.map(({ lng, lat }) => project(lng, lat)) };
 }
+
+export function joinRecordedSegments(segments: (RoutePathPoint[] | undefined)[]) {
+  const joined: RoutePathPoint[] = [];
+  for (const segment of segments) {
+    if (!segment || segment.length < 2) return [];
+    const previous = joined.at(-1);
+    const first = segment[0];
+    if (previous) {
+      const longitudeScale = Math.cos((first[1] + previous[1]) * Math.PI / 360);
+      const gapMetres = 111_195 * Math.hypot((first[0] - previous[0]) * longitudeScale, first[1] - previous[1]);
+      if (gapMetres > 1) return [];
+    }
+    const duplicate = previous && previous[0] === first[0] && previous[1] === first[1];
+    for (let i = duplicate ? 1 : 0; i < segment.length; i++) joined.push(segment[i]);
+  }
+  return joined;
+}

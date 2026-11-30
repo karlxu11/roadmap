@@ -730,12 +730,23 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .admin-library-group a { text-decoration: none; }
 .admin-library-group .roadbook-item-copy { min-width: 0; overflow-wrap: anywhere; }
 .admin-library-group .roadbook-item-arrow { flex-shrink: 0; color: var(--blue); }
+.admin-library-book { position: relative; }
+.admin-library-book .roadbook-item-arrow::after { content: ""; position: absolute; inset: 0; border-radius: inherit; }
+.admin-library-book:has(a:focus-visible) { outline: 2px solid var(--blue); }
+.admin-library-copy { position: relative; z-index: 1; flex: none; padding: 6px 9px; border: 1px solid #d6def7; border-radius: 6px; background: white; color: var(--blue); font-size: 11px; }
+.admin-library-copy:disabled { opacity: .55; }
+.admin-library-copy-error { margin: 4px 0; color: #a53b21; font-size: 12px; }
 .admin-library-more { justify-self: center; }
 .admin-library-message { padding: 20px 0; margin: 0; color: #5f6d82; font-size: 13px; text-align: center; }
 .admin-library-message button { margin-left: 6px; }
 @media (max-width: 620px) {
   .topbar:has(.admin-library-trigger) { height: auto; flex-wrap: wrap; gap: 8px; padding-block: 10px; }
   .topbar:has(.admin-library-trigger) .top-actions { flex-wrap: wrap; }
+}
+@media (max-width: 460px) {
+  .admin-library-book { flex-wrap: wrap; row-gap: 5px; }
+  .admin-library-book .roadbook-item-copy { flex-basis: 100%; }
+  .admin-library-copy { margin-left: auto; }
 }
 .admin-users-head-actions { display: flex; align-items: center; gap: 9px; color: #7f8a9c; font-size: 11px; }
 .admin-users-lead { margin: 16px 0 21px; color: #738094; font-size: 12px; line-height: 1.7; }

@@ -314,15 +314,19 @@ async function listLinks(kv: KVNamespace, ownerId: string | undefined, params: U
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
-export async function readArchivedRoadbookMap(kv: KVNamespace, ownerId: string, roadbook: Snapshot["roadbook"], current?: Pick<Snapshot, "legs" | "paths">) {
+export async function readArchivedRoadbookMap(kv: KVNamespace, ownerId: string, roadbook: Snapshot["roadbook"],
+  { current, requireSuccessfulRead = false }: { current?: Pick<Snapshot, "legs" | "paths">; requireSuccessfulRead?: boolean } = {}) {
   let map = { roadbook, legs: current?.legs ?? {}, paths: current?.paths ?? {} };
   if (roadbook.id && Array.isArray(roadbook.days) && !hasCompletePrivateRoadbookMap(map)) {
+    let readFailed = false;
     try {
       if (!current) {
         const saved = await readPrivateRoadbookMap(kv, ownerId, { id: roadbook.id, days: roadbook.days });
         map = fillMissingShareRoutes(map, saved.map);
       }
-    } catch { /* Existing shares can still supply the map if its private copy is unavailable. */ }
+    } catch {
+      readFailed = true;
+    }
     if (hasCompletePrivateRoadbookMap(map)) return { legs: map.legs, paths: map.paths };
     try {
       const { links, legacyTokens } = await shareDirectory(kv, ownerId, false);
@@ -347,9 +351,11 @@ export async function readArchivedRoadbookMap(kv: KVNamespace, ownerId: string, 
         if (hasCompletePrivateRoadbookMap(map)) break;
       }
     } catch {
-      // A temporarily unavailable optional archive should not hide the
-      // owner's current itinerary or matching routes already read.
+      readFailed = true;
     }
+    // Interactive editors may request directions for any missing segments.
+    // Never turn a failed KV read into an authoritative cache miss for them.
+    if (requireSuccessfulRead && readFailed && !hasCompletePrivateRoadbookMap(map)) throw new Error("map_storage_unavailable");
   }
   return { legs: map.legs, paths: map.paths };
 }

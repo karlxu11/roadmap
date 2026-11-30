@@ -43,6 +43,93 @@ function cookieFrom(response) {
   return response.headers.get("set-cookie")?.split(";", 1)[0] ?? "";
 }
 
+test("admin copies an editable itinerary and its saved routes without overwriting either library", async t => {
+  const upstream = t.mock.method(globalThis, "fetch", async () => { throw new Error("copy must not calculate directions"); });
+  const worker = await loadWorker(), kv = makeKv();
+  const env = { ROADBOOK_KV: kv, allowregister: "1", ROADBOOK_ADMIN_PASSWORD: crypto.randomUUID() };
+  const request = (path, init = {}) => worker.fetch(new Request("http://localhost" + path, init), env, context());
+  const originalAdminBook = { id: "overlap", title: "管理员自己的原稿", days: [] };
+  await kv.put("roadbooks:admin-starters-v1", "1");
+  await kv.put("roadbooks:user:u_admin", [originalAdminBook]);
+  const login = await request("/api/auth/login", { method: "POST", body: JSON.stringify({ username: "admin", password: env.ROADBOOK_ADMIN_PASSWORD }) });
+  const admin = { cookie: cookieFrom(login) };
+  const owner = { id: "u_reader", username: "reader", amap: {} };
+  const token = "z".repeat(32);
+  await kv.put("roadbook-user:id:" + owner.id, owner);
+  await kv.put("roadbook-session:" + token, { userId: owner.id, user: owner });
+  const reader = { cookie: "roadbook_session=" + token };
+  const stops = [{ id: "one", name: "起点", lng: 121, lat: 30, note: "带水" }, { id: "two", name: "终点", lng: 121.1, lat: 30.1 }];
+  const original = { id: "overlap", title: "北京路书", description: "保留原始说明", startDate: "2026-11-30", days: [{ id: "day", stops }] };
+  const paths = { "121.000000,30.000000|121.100000,30.100000": [[121, 30], [121.04, 30.05], [121.1, 30.1]] };
+  const metric = { distance: 12345, duration: 1250, tolls: 0 };
+  const save = (books, headers, query = "") => request("/api/roadbooks" + query, { method: "PUT", headers, body: JSON.stringify(books) });
+  assert.equal((await save({ roadbooks: [original], map: { roadbookId: original.id, legs: { one: metric }, paths } }, reader)).status, 200);
+  const copy = (id, headers = admin) => request("/api/admin/roadbooks/copy?ownerId=u_reader&roadbookId=overlap", { method: "POST", headers, body: JSON.stringify({ requestId: id }) });
+  const ids = [crypto.randomUUID(), crypto.randomUUID()];
+  assert.equal((await copy(ids[0], {})).status, 401);
+  assert.equal((await copy(ids[0], reader)).status, 403);
+  assert.equal((await copy("bad-id")).status, 400);
+
+  const put = kv.put;
+  let failInsertion = true;
+  kv.put = async (key, ...args) => {
+    if (key.startsWith("roadbook-library-copy:") && failInsertion) {
+      failInsertion = false;
+      throw new Error("simulated interrupted insertion");
+    }
+    return put(key, ...args);
+  };
+  const adminBooks = async () => (await (await request("/api/roadbooks", { headers: admin })).json()).roadbooks;
+  assert.equal((await copy(ids[0])).status, 503);
+  assert.deepEqual(await adminBooks(), [originalAdminBook]);
+  const created = await Promise.all(ids.map(id => copy(id)));
+  assert.deepEqual(created.map(r => r.status), [201, 201]);
+  const [first, second] = await Promise.all(created.map(r => r.json()));
+  const body = first.roadbook;
+  assert.equal(body.title, original.title + " 副本");
+  assert.equal(body.description, original.description);
+  assert.equal(body.startDate, original.startDate);
+  assert.notEqual(body.id, original.id);
+  assert.notEqual(body.id, second.roadbook.id);
+  assert.notEqual(body.days[0].id, original.days[0].id);
+  assert.notEqual(body.days[0].stops[0].id, stops[0].id);
+  assert.equal(body.days[0].stops[0].note, "带水");
+  assert.deepEqual(first.legs, { [body.days[0].stops[0].id]: metric });
+  assert.deepEqual(first.paths, paths);
+  const savedCopy = async () => (await (await request("/api/roadbooks/map?roadbookId=" + body.id, { headers: admin })).json());
+  assert.deepEqual((await savedCopy()).paths, paths);
+  assert.deepEqual((await savedCopy()).legs, first.legs);
+  assert.equal((await copy(ids[0])).status, 200);
+  assert.equal((await adminBooks()).length, 3);
+  // A stale tab saves just the library it knew before either copy completed.
+  assert.equal((await save([originalAdminBook], admin)).status, 200);
+  assert.equal((await adminBooks()).length, 3);
+  const edited = { ...body, title: "独立编辑" };
+  assert.equal((await save([edited, originalAdminBook], admin)).status, 200);
+  assert.equal((await adminBooks()).find(book => book.id === body.id).title, "独立编辑");
+  assert.equal((await adminBooks()).length, 3);
+  // A yet older device also cannot delete a copy another device has edited.
+  assert.equal((await save([originalAdminBook], admin)).status, 200);
+  assert.equal((await adminBooks()).find(book => book.id === body.id).title, "独立编辑");
+  assert.deepEqual((await savedCopy()).paths, paths);
+  assert.deepEqual((await savedCopy()).legs, first.legs);
+  // Simulate a region that still only sees the old whole-library value.
+  await kv.put("roadbooks:user:u_admin", [originalAdminBook]);
+  assert.equal((await adminBooks()).find(book => book.id === body.id).title, "独立编辑");
+  assert.deepEqual((await savedCopy()).paths, paths);
+  assert.equal((await save([edited, originalAdminBook], admin, "?deletedCopy=" + second.roadbook.id)).status, 200);
+  assert.deepEqual(await adminBooks(), [edited, originalAdminBook]);
+  assert.equal((await save([originalAdminBook], admin, "?deletedCopy=" + edited.id)).status, 200);
+  assert.deepEqual(await adminBooks(), [originalAdminBook]);
+  assert.equal((await request("/api/roadbooks/map?roadbookId=" + edited.id, { headers: admin })).status, 404);
+  assert.equal((await kv.list({ prefix: "roadbook-private-map:u_admin:" })).keys.length, 0);
+  assert.equal((await kv.list({ prefix: "roadbook-library-copy:u_admin:" })).keys.length, 0);
+  assert.deepEqual((await (await request("/api/roadbooks", { headers: reader })).json()).roadbooks, [original]);
+  assert.deepEqual((await (await request("/api/roadbooks/map?roadbookId=overlap", { headers: reader })).json()).legs, { one: metric });
+  assert.equal((await request("/api/roadbooks/map?roadbookId=" + body.id, { headers: reader })).status, 404);
+  assert.equal(upstream.mock.callCount(), 0);
+});
+
 test("only admin can browse paginated account libraries and open a selected owner's roadbook", async () => {
   const worker = await loadWorker();
   const kv = makeKv();
@@ -162,6 +249,12 @@ test("admin detail reads matching routes from the selected owner's expired archi
   assert.deepEqual(complete.paths, { [pathKey]: path });
   assert.equal(reads.filter(key => key.startsWith("roadbook-share-content:")).length, 1);
   assert.deepEqual((await open("bob")).legs, { a: metric(900), b: metric(901) });
+  const readerToken = "x".repeat(32);
+  await kv.put("roadbook-session:" + readerToken, { userId: "u_alice" });
+  const openOwn = () => request("/api/roadbooks/map?roadbookId=shared-book-id", { headers: { cookie: "roadbook_session=" + readerToken } });
+  const own = await openOwn();
+  assert.equal(own.status, 200);
+  assert.deepEqual(await own.json(), { ok: true, roadbook: book, legs: complete.legs, paths: complete.paths });
   assert.equal((await request(publicLink)).status, 404);
   const updated = { ...book, days: [{ stops: [stops[0], stops[1], { ...stops[2], lng: 123 }] }] };
   await kv.put("roadbooks:user:u_alice", [updated]);
@@ -176,6 +269,7 @@ test("admin detail reads matching routes from the selected owner's expired archi
   const withoutMap = await open("alice");
   assert.deepEqual(withoutMap.roadbook, updated);
   assert.deepEqual([withoutMap.legs, withoutMap.paths], [{}, {}]);
+  assert.equal((await openOwn()).status, 503);
 });
 
 test("admin upgrades preserve account data and bind login sessions to the current secret", async () => {
@@ -386,6 +480,30 @@ test("saves private maps without shares and preserves route contributions across
   assert.deepEqual((await detail("alice")).paths, { [dayKey]: line });
   assert.equal((await save("bob", [book])).status, 200);
   assert.deepEqual((await detail("bob")).legs, {});
+  const ownerEndpoint = "/api/roadbooks/map?roadbookId=book";
+  const ownerMap = (name, init = {}, path = ownerEndpoint) => request(path, { ...init, headers: { cookie: users.get(name).cookie } });
+  const putMap = (name, draft) => ownerMap(name, { method: "PUT", body: JSON.stringify(draft) });
+  assert.equal((await request(ownerEndpoint)).status, 401);
+  const unbound = await worker.fetch(new Request("http://localhost" + ownerEndpoint), {}, context());
+  assert.equal(unbound.status, 503);
+  assert.equal((await unbound.json()).error, "storage_unconfigured");
+  assert.equal((await ownerMap("alice", {}, "/api/roadbooks/map")).status, 400);
+  assert.equal((await ownerMap("alice", {}, "/api/roadbooks/map?roadbookId=unknown")).status, 404);
+  assert.equal((await ownerMap("alice", {}, ownerEndpoint + "&ownerId=" + users.get("bob").id)).status, 400);
+  assert.equal((await ownerMap("alice", { method: "POST" })).status, 405);
+  const own = await ownerMap("alice");
+  assert.match(own.headers.get("cache-control"), /private, no-store/);
+  assert.deepEqual(await own.json(), { ok: true, roadbook: book, legs: { a: metric(1), b: metric(2) }, paths: { [dayKey]: line } });
+  assert.deepEqual((await (await ownerMap("bob")).json()).legs, {});
+  const contribution = { roadbook: book, legs: { b: metric(6) } };
+  assert.equal((await putMap("bob", { ...contribution, roadbook: { ...book, days: [{ stops: stops.slice().reverse() }] } })).status, 409);
+  assert.equal((await putMap("bob", { ...contribution, legs: { unrelated: metric(9) } })).status, 400);
+  assert.deepEqual((await (await putMap("bob", contribution)).json()).legs, contribution.legs);
+  const trackPut = t.mock.method(kv, "put");
+  assert.equal((await putMap("bob", contribution)).status, 200);
+  assert.equal(trackPut.mock.callCount(), 0);
+  trackPut.mock.restore();
+  assert.deepEqual((await (await ownerMap("alice")).json()).legs, { a: metric(1), b: metric(2) });
   const repair = "/api/admin/roadbooks/map?" + new URLSearchParams({ ownerId: users.get("bob").id, roadbookId: book.id });
   const post = (headers, routebook, legs, paths = {}) => request(repair, {
     headers, method: "POST", body: JSON.stringify({ roadbook: routebook, legs, paths }),
@@ -398,8 +516,9 @@ test("saves private maps without shares and preserves route contributions across
   assert.equal((await post(admin.headers, book, { other: metric(99) })).status, 400);
   const repaired = await post(admin.headers, book, { a: metric(5) }, { [dayKey]: line });
   assert.equal(repaired.status, 200);
-  assert.deepEqual((await repaired.json()).legs, { a: metric(5) });
-  assert.deepEqual((await detail("bob")).legs, { a: metric(5) });
+  assert.deepEqual((await repaired.json()).legs, { a: metric(5), b: metric(6) });
+  assert.deepEqual((await detail("bob")).legs, { a: metric(5), b: metric(6) });
+  assert.deepEqual((await (await ownerMap("bob")).json()).legs, { a: metric(5), b: metric(6) });
   assert.deepEqual((await detail("alice")).legs, { a: metric(1), b: metric(2) });
   assert.equal((await save("alice", { roadbooks: [book], map: { roadbookId: "wrong", legs: {} } })).status, 400);
   assert.equal((await save("alice", [book])).status, 200);
@@ -464,4 +583,31 @@ test("a confirmed private map repair routes only adjacent stops with the selecte
     assert.deepEqual((await result.json()).route, { distance: 42, duration: 15, tolls: 0, path: [] });
   }
   assert.deepEqual(seen, ["first-user-key", "second-user-key"]);
+});
+
+test("ordinary editor directions only use the logged-in account's credentials", async t => {
+  const worker = await loadWorker();
+  const kv = makeKv();
+  const env = { ROADBOOK_KV: kv, allowregister: "1", AMAP_WEB_SERVICE_KEY: "deployment-key", AMAP_JS_KEY: "deployment-js" };
+  const seen = [];
+  t.mock.method(globalThis, "fetch", async input => {
+    seen.push(new URL(input).searchParams.get("key"));
+    return Response.json({ status: "1", route: { paths: [{ distance: "42", cost: { duration: "15", tolls: "0" }, steps: [] }] } });
+  });
+  for (const [username, amap] of [["first", { webKey: "first-key" }], ["second", { webKey: "second-key" }], ["legacy", undefined]]) {
+    const user = { id: "u_" + username, username, amap };
+    const token = username[0].repeat(32);
+    await kv.put("roadbook-user:id:" + user.id, user);
+    await kv.put("roadbook-session:" + token, { userId: user.id, user });
+    const request = path => worker.fetch(new Request("http://localhost" + path, { headers: { cookie: "roadbook_session=" + token } }), env, context());
+    const route = await request("/api/amap/route?origin=110,30&destination=111,31");
+    if (amap) {
+      assert.equal(route.status, 200);
+    } else {
+      assert.equal(route.status, 422);
+      assert.equal((await route.json()).error, "owner_key_missing");
+      assert.deepEqual(await (await request("/api/amap-config")).json(), { jsKey: "", securityCode: "", webKey: "" });
+    }
+  }
+  assert.deepEqual(seen, ["first-key", "second-key"]);
 });

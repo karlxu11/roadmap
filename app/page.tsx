@@ -9,10 +9,10 @@ import { AdminMapRepairButton } from "./admin-map-repair-button";
 import { daxinganlingDays, initialDays as importedDays, tibetDays } from "./roadbook-data";
 import { resolveHydratedRoadbooks, resolveSuccessfulSaveDuringBaselineMigration, resolveUseCloudAfterBaselineMigration } from "./merge-roadbooks";
 import { failedRoute, nextRouteRetry, restoreRouteRetry, routeCanRun, type RouteRetry } from "./route-retry";
-import { combineRoutePaths, hasDrawableRoutePath, normalizeRoutePath, projectRoutePaths } from "./route-path";
+import { joinRecordedSegments, hasDrawableRoutePath, normalizeRoutePath, projectRoutePaths } from "./route-path";
 import { inlineShareUrl, publishShare } from "./share-url";
-import { fillMissingShareRoutes, hasDetailedSharePath, shareRouteCoverage } from "./share-routes";
-import { cachedRoadbookMap, legCacheKey, mergeCachedLeg, planShareRoutes, recordedDayPaths, routeCacheKey, sampleRoutePath, totalRecordedMetric, type CachedLeg } from "./prepare-share-routes";
+import { fillMissingShareRoutes, hasDetailedSharePath, isNavigableShareStop, shareRouteCoverage } from "./share-routes";
+import { cachedRoadbookMap, editorDayPaths, hydrateRecordedMap, legCacheKey, mergeCachedLeg, planShareRoutes, recordedDayPaths, routeCacheKey, sampleRoutePath, totalRecordedMetric, type CachedLeg } from "./prepare-share-routes";
 import { mergeShareHistory, renewalDurations, shareAvailability, shareManagementRows, type CloudShareLink, type RenewalDuration, type ShareLink } from "./share-management";
 import { normalizedStayMinutes } from "./stay-time";
 import { collectPrintLegs, preparePrintMetrics, readPrintMetrics, type PrintMetric } from "./print-metrics";
@@ -243,14 +243,13 @@ function saveRouteCache(cache: RouteCache, storageScope = "legacy") {
   }
 }
 
-function isFreshCachedLeg(leg: CachedLeg | undefined, now = Date.now(), requirePath = false) {
+function isFreshCachedLeg(leg: CachedLeg | undefined, now = Date.now()) {
   return Boolean(
     leg
     && Number.isFinite(leg.cachedAt)
-    && now - leg.cachedAt < ROUTE_CACHE_TTL
+    && (leg.recorded || now - leg.cachedAt < ROUTE_CACHE_TTL)
     && Number.isFinite(leg.distance)
-    && Number.isFinite(leg.duration)
-    && (!requirePath || hasDrawableRoutePath(leg.path)),
+    && Number.isFinite(leg.duration),
   );
 }
 
@@ -714,8 +713,9 @@ async function fetchRemoteRoadbooks(storageScope = "legacy") {
   return { roadbooks: seeded.roadbooks, added: seeded.added };
 }
 
-async function saveRemoteRoadbooks(roadbooks: Roadbook[], map?: ReturnType<typeof cachedRoadbookMap>) {
-  const response = await fetch("/api/roadbooks", {
+async function saveRemoteRoadbooks(roadbooks: Roadbook[], map?: ReturnType<typeof cachedRoadbookMap>, deletedId?: string) {
+  const query = deletedId?.startsWith("roadbook-copy-") ? "?" + new URLSearchParams({ deletedCopy: deletedId }) : "";
+  const response = await fetch("/api/roadbooks" + query, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(map ? { roadbooks, map } : roadbooks),
@@ -786,34 +786,17 @@ async function fetchShareSnapshot(link: ShareLink) {
 }
 
 function cacheImportedShareSnapshot(roadbook: Roadbook, snapshot: SharedSnapshot, cache: RouteCache) {
-  const now = Date.now();
-  snapshot.roadbook.days.forEach((day) => {
-    day.stops.slice(0, -1).forEach((stop, index) => {
-      const destination = day.stops[index + 1];
-      const metric = snapshot.legs[stop.id];
-      if (!metric || typeof metric.distance !== "number" || typeof metric.duration !== "number") return;
-      const key = legCacheKey(stop, destination);
-      const existing = cache.legs[key];
-      cache.legs[key] = {
-        distance: metric.distance,
-        duration: metric.duration,
-        tolls: typeof metric.tolls === "number" ? metric.tolls : existing?.tolls ?? null,
-        path: existing?.path,
-        cachedAt: now,
-      };
-    });
-  });
-  Object.entries(snapshot.paths ?? {}).forEach(([key, path]) => {
-    if (path.length >= 2) cache.paths[key] = path;
-  });
+  hydrateRecordedMap(snapshot, cache);
   cacheRoadbookPaths(roadbook, cache);
 }
 
 function cacheRoadbookPaths(roadbook: Roadbook, cache: RouteCache) {
   roadbook.days.forEach((day) => {
     if (day.stops.length < 2) return;
-    const path = combineRoutePaths(day.stops.slice(0, -1).map((stop, index) => cache.legs[legCacheKey(stop, day.stops[index + 1])]?.path));
-    if (path.length >= 2) cache.paths[routeCacheKey(day.stops)] = path;
+    const key = routeCacheKey(day.stops);
+    if (hasDetailedSharePath(cache.paths[key], day.stops)) return;
+    const path = joinRecordedSegments(day.stops.slice(0, -1).map((stop, index) => cache.legs[legCacheKey(stop, day.stops[index + 1])]?.path));
+    if (hasDetailedSharePath(path, day.stops)) cache.paths[key] = path;
   });
 }
 
@@ -1031,7 +1014,10 @@ export default function Home() {
   const [activeServiceAreaLeg, setActiveServiceAreaLeg] = useState<string | null>(null);
   const [routeCacheLegs, setRouteCacheLegs] = useState<Record<string, CachedLeg>>({});
   const [routeCacheVersion, setRouteCacheVersion] = useState(0);
-  const [selectedRouteCacheVersion, setSelectedRouteCacheVersion] = useState(0);
+  const [ownerMapRead, setOwnerMapRead] = useState<{ key: string; status: "ready" | "draft" | "error" } | null>(null);
+  const [ownerMapAttempt, setOwnerMapAttempt] = useState(0);
+  const hydratedMapsRef = useRef(new Set<string>());
+  const listedCloudBooksRef = useRef<Set<string> | null>(null);
   const [routeRetryVersion, setRouteRetryVersion] = useState(0);
   const [settings, setSettings] = useState({ jsKey: "", securityCode: "", webKey: "" });
   const [editorWidth, setEditorWidth] = useState(DEFAULT_EDITOR_WIDTH);
@@ -1044,8 +1030,7 @@ export default function Home() {
   const mapContainer = useRef<HTMLDivElement>(null);
   const mapRef = useRef<AMapMap | null>(null);
   const markersRef = useRef<AMapMarker[]>([]);
-  const routeLineRef = useRef<AMapPolyline | null>(null);
-  const overviewRouteLinesRef = useRef<AMapPolyline[]>([]);
+  const routeLinesRef = useRef<AMapPolyline[]>([]);
   const routeCacheRef = useRef<RouteCache>({ legs: {}, paths: {}, errors: {} });
   const pendingLegsRef = useRef(new Map<string, Promise<CachedLeg | null>>());
   const pendingServiceAreasRef = useRef(new Map<string, Promise<void>>());
@@ -1066,6 +1051,11 @@ export default function Home() {
     storageScopeRef.current = storageScope;
   }, [storageScope]);
 
+  const bookId = activeRoadbook.id;
+  const ownerMapKey = authReady && authUser && !readOnly && !showAdminLibrary && storageStatus !== "loading" ? JSON.stringify([storageScope, bookId]) : "";
+  const ownerMapReady = readOnly || !authUser || (ownerMapRead?.key === ownerMapKey && ownerMapRead.status !== "error");
+  const ownerMapError = ownerMapRead?.key === ownerMapKey && ownerMapRead.status === "error";
+
   const selectedDay = days.find((day) => day.id === selectedDayId) ?? days[0];
   const selectedDayIndex = Math.max(days.findIndex((day) => day.id === selectedDayId), 0);
   const isShareOverview = readOnly && shareMapMode === "overview";
@@ -1082,26 +1072,29 @@ export default function Home() {
       ? [start, { ...finalStop, mapLabel: "终点" }]
       : [start];
   }), [days]);
-  const roadbookOverviewPaths = useMemo(() => days.flatMap((day) => {
+  const overviewDayPaths = useMemo(() => days.map((day) => {
     if (day.stops.length < 2) return [];
     if (adminReader) return recordedDayPaths(day.stops, sharedSnapshot?.paths);
     if (readOnly) {
       const path = sharedSnapshot?.paths?.[routeCacheKey(day.stops)];
       return hasDetailedSharePath(path, day.stops) ? [path] : [];
     }
-    const combinedPath = combineRoutePaths(day.stops.slice(0, -1).map((stop, index) => routeCacheLegs[legCacheKey(stop, day.stops[index + 1])]?.path));
-    const path = combinedPath.length >= 2 ? combinedPath : routeCacheRef.current.paths[routeCacheKey(day.stops)];
-    return path?.length && path.length >= 2 ? [path] : [];
+    return editorDayPaths(day.stops, routeCacheRef.current.paths, routeCacheLegs);
   }), [adminReader, days, readOnly, routeCacheLegs, sharedSnapshot]);
+  const roadbookOverviewPaths = useMemo(() => overviewDayPaths.flat(), [overviewDayPaths]);
+  const missingPathDays = days.filter((day, index) => day.stops.length >= 2
+    && !hasDetailedSharePath(overviewDayPaths[index][0], day.stops)
+    && overviewDayPaths[index].length !== day.stops.length - 1).length;
   const mapStops = isRoadbookOverview ? overviewStops : selectedDay.stops;
   const mapMarkerStops: MapMarkerStop[] = isRoadbookOverview ? overviewMapMarkers : selectedDay.stops;
   const mapRoutePaths = useMemo(() => {
     if (isRoadbookOverview) return roadbookOverviewPaths;
     if (adminReader) return recordedDayPaths(selectedDay.stops, sharedSnapshot?.paths);
-    if (!readOnly || !sharedSnapshot) return [] as Array<Array<[number, number]>>;
+    if (!readOnly) return editorDayPaths(selectedDay.stops, routeCacheRef.current.paths, routeCacheLegs);
+    if (!sharedSnapshot) return [];
     const path = sharedSnapshot.paths?.[routeCacheKey(selectedDay.stops)];
     return hasDetailedSharePath(path, selectedDay.stops) ? [path] : [];
-  }, [adminReader, isRoadbookOverview, readOnly, roadbookOverviewPaths, selectedDay.stops, sharedSnapshot]);
+  }, [adminReader, isRoadbookOverview, readOnly, roadbookOverviewPaths, routeCacheLegs, selectedDay.stops, sharedSnapshot]);
   const sharedMapProjection = useMemo(() => projectRoutePaths(mapRoutePaths, mapMarkerStops, mapStops), [mapMarkerStops, mapRoutePaths, mapStops]);
   const mapMarkerDependencyKey = useMemo(() => mapMarkerStops.map((stop) => `${stop.id}:${stop.lng.toFixed(6)},${stop.lat.toFixed(6)}`).join("|"), [mapMarkerStops]);
   const deferredMapMarkerDependencyKey = useDeferredValue(mapMarkerDependencyKey);
@@ -1123,7 +1116,7 @@ export default function Home() {
         if (sharedSnapshot) return undefined;
         return routeCacheLegs[legCacheKey(stop, day.stops[index + 1])];
       });
-      const complete = metrics.length > 0 && metrics.every((metric) => metric && typeof metric.distance === "number");
+      const complete = metrics.every((metric) => metric && typeof metric.distance === "number");
       return {
         dayId: day.id,
         complete,
@@ -1181,7 +1174,7 @@ export default function Home() {
         if (current?.status === "ready") return current;
         return routeCacheLegs[legCacheKey(stop, day.stops[index + 1])];
       });
-      const complete = metrics.length > 0 && metrics.every((metric) => metric && typeof metric.tolls === "number");
+      const complete = metrics.every((metric) => metric && typeof metric.tolls === "number");
       return {
         day,
         complete,
@@ -1378,6 +1371,7 @@ export default function Home() {
     });
     fetchRemoteRoadbooks(storageScope).then(async (remotePayload) => {
       if (cancelled) return;
+      listedCloudBooksRef.current = new Set(remotePayload?.roadbooks.map(book => book.id));
       if (remotePayload) {
         const remoteRoadbooks = remotePayload.roadbooks;
         // 本机未保存草稿不再挡住云端。用“上次已观察的云端快照”区分新增和删除；
@@ -1434,6 +1428,75 @@ export default function Home() {
   }, [authReady, storageScope]);
 
   useEffect(() => {
+    if (!ownerMapKey) return;
+    const controller = new AbortController();
+    async function readMap() {
+      if (!hydratedMapsRef.current.has(ownerMapKey)) {
+        const query = new URLSearchParams({ roadbookId: bookId });
+        const response = await fetch(`/api/roadbooks/map?${query}`, { cache: "no-store", signal: controller.signal });
+        const data = await response.json() as ReadOnlyRoadbook & { error?: string };
+        if (controller.signal.aborted) return;
+        if (response.status === 404 && data?.error === "roadbook_not_found") {
+          if (hydratedMapsRef.current.has(ownerMapKey)) {
+            setOwnerMapRead({ key: ownerMapKey, status: "ready" });
+            return;
+          }
+          if (listedCloudBooksRef.current && !listedCloudBooksRef.current.has(bookId)) {
+            setOwnerMapRead({ key: ownerMapKey, status: "draft" });
+            return;
+          }
+        }
+        if (!response.ok || data?.roadbook?.id !== bookId || !Array.isArray(data.roadbook.days)
+          || !data.legs || typeof data.legs !== "object" || Array.isArray(data.legs)) throw new Error("invalid_map");
+        hydrateRecordedMap(data, routeCacheRef.current);
+        scheduleRouteCacheSave();
+        hydratedMapsRef.current.add(ownerMapKey);
+        setRouteCacheLegs({ ...routeCacheRef.current.legs });
+        setRouteCacheVersion(version => version + 1);
+      }
+      if (!controller.signal.aborted) setOwnerMapRead({ key: ownerMapKey, status: "ready" });
+    }
+    void readMap().catch(() => {
+      if (!controller.signal.aborted) setOwnerMapRead({ key: ownerMapKey, status: "error" });
+    });
+    return () => controller.abort();
+  }, [bookId, ownerMapKey, ownerMapAttempt]);
+
+  useEffect(() => {
+    if (!ownerMapError) return;
+    const retry = () => setOwnerMapAttempt(attempt => attempt + 1);
+    window.addEventListener("online", retry);
+    return () => window.removeEventListener("online", retry);
+  }, [ownerMapError]);
+
+  // A completed batch can be checkpointed without saving the owner's draft.
+  // The Worker also checks that the itinerary still matches the stored book.
+  function persistCalculatedMap(roadbook: Roadbook, cache: RouteCache) {
+    if (!ownerMapKey || !hydratedMapsRef.current.has(ownerMapKey)) return;
+    const map = cachedRoadbookMap(roadbook, cache);
+    if (!map) return;
+    const layout = { id: roadbook.id, days: roadbook.days.map(day => ({
+      stops: day.stops.map(stop => isNavigableShareStop(stop) ? { id: stop.id, lng: stop.lng, lat: stop.lat } : null),
+    })) };
+    const query = new URLSearchParams({ roadbookId: roadbook.id });
+    void fetch(`/api/roadbooks/map?${query}`, {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ roadbook: layout, legs: map.legs, paths: map.paths }),
+    }).then(async response => {
+      // An edited or deleted draft will be handled by the ordinary book save.
+      if (response.status === 404 || response.status === 409) return;
+      if (!response.ok) throw new Error("map_save_failed");
+      const saved = await response.json() as ReadOnlyRoadbook;
+      if (cache === routeCacheRef.current && storageScope === storageScopeRef.current && saved.roadbook?.id === roadbook.id) {
+        hydrateRecordedMap(saved, cache);
+        setRouteCacheLegs({ ...cache.legs });
+      }
+    }).catch(() => {
+      if (cache === routeCacheRef.current) flash("路线已保存在本机。点击「保存路书」可重新同步到云端。");
+    });
+  }
+
+  useEffect(() => {
     const handleBeforePrint = () => {
       const payload = printPayloadRef.current ?? {
         roadbook: activeRoadbook,
@@ -1461,7 +1524,7 @@ export default function Home() {
     };
   // 快捷键始终使用当前路书与分享快照；缓存和准备状态通过 ref 读取。
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeRoadbook, sharedSnapshot, storageStatus]);
+  }, [activeRoadbook, sharedSnapshot, storageStatus, ownerMapReady]);
 
   useEffect(() => {
     const handlePageHide = () => {
@@ -1474,7 +1537,7 @@ export default function Home() {
       flushScheduledRoadbookSave();
       flushScheduledRouteCacheSave();
       markersRef.current.forEach((marker) => marker.setMap(null));
-      routeLineRef.current?.setMap(null);
+      routeLinesRef.current.forEach(line => line.setMap(null));
       mapRef.current?.destroy();
       mapRef.current = null;
     };
@@ -1573,37 +1636,18 @@ export default function Home() {
     // initialization reliably trigger a route render.
     if (storageStatus === "loading" || !amapLoaded || !mapReady || !window.AMap || !mapRef.current) return;
     const map = mapRef.current;
-    const routeKey = routeCacheKey(selectedDay.stops);
-    const combinedPath = selectedDay.stops.length >= 2
-      ? combineRoutePaths(selectedDay.stops.slice(0, -1).map((stop, index) => routeCacheRef.current.legs[legCacheKey(stop, selectedDay.stops[index + 1])]?.path))
-      : [];
-    const cachedPath = !readOnly ? combinedPath : mapRoutePaths[0] ?? [];
-    if (!readOnly) {
-      if (combinedPath.length >= 2) routeCacheRef.current.paths[routeKey] = combinedPath;
-      else delete routeCacheRef.current.paths[routeKey];
-      scheduleRouteCacheSave();
-    }
     const frame = window.requestAnimationFrame(() => {
-      routeLineRef.current?.setMap(null);
-      routeLineRef.current = null;
-      overviewRouteLinesRef.current.forEach((line) => line.setMap(null));
-      overviewRouteLinesRef.current = [];
-      if (isRoadbookOverview) {
-        overviewRouteLinesRef.current = mapRoutePaths.map((path, index) => {
-          const line = new window.AMap!.Polyline({ path, strokeColor: index % 2 ? "#5a78df" : "#3559d9", strokeWeight: 5, strokeOpacity: 0.78, lineJoin: "round" });
-          line.setMap(map);
-          return line;
-        });
-        if (overviewRouteLinesRef.current.length) map.setFitView([...markersRef.current, ...overviewRouteLinesRef.current]);
-      } else if (cachedPath.length >= 2) {
-        routeLineRef.current = new window.AMap!.Polyline({ path: cachedPath, strokeColor: "#dc6b3f", strokeWeight: 5, strokeOpacity: 0.82, lineJoin: "round" });
-        routeLineRef.current.setMap(map);
-        map.setFitView([...markersRef.current, routeLineRef.current]);
-      }
+      routeLinesRef.current.forEach(line => line.setMap(null));
+      routeLinesRef.current = mapRoutePaths.map((path, index) => {
+        const strokeColor = isRoadbookOverview ? (index % 2 ? "#5a78df" : "#3559d9") : "#dc6b3f";
+        const line = new window.AMap!.Polyline({ path, strokeColor, strokeWeight: 5, strokeOpacity: 0.82, lineJoin: "round" });
+        line.setMap(map);
+        return line;
+      });
+      if (routeLinesRef.current.length) map.setFitView([...markersRef.current, ...routeLinesRef.current]);
     });
     return () => window.cancelAnimationFrame(frame);
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [amapLoaded, isRoadbookOverview, mapReady, readOnly, deferredRoutePlanDependencyKey, deferredSelectedDayRouteDependencyKey, mapRoutePaths, selectedRouteCacheVersion, storageStatus]);
+  }, [amapLoaded, isRoadbookOverview, mapReady, mapRoutePaths, storageStatus]);
 
   useEffect(() => {
     function retryAfterReconnect() {
@@ -1645,15 +1689,16 @@ export default function Home() {
     }));
     setLegMetrics(initialMetrics);
 
-    const selectedLegs = selectedDay.stops.slice(0, -1).map((stop, index) => ({
-      stop,
-      destination: selectedDay.stops[index + 1],
-      key: legCacheKey(stop, selectedDay.stops[index + 1]),
-    })).filter(({ stop, destination }) => !isRoutePlaceholder(stop) && !isRoutePlaceholder(destination));
+    if (!ownerMapReady) return;
+    const cache = routeCacheRef.current;
+    const missing = (at: number) => planShareRoutes([selectedDay], { legs: {} }, key => {
+      const leg = cache.legs[key];
+      return isFreshCachedLeg(leg, at) ? leg : undefined;
+    }, cache.paths, { joinPaths: joinRecordedSegments, includePathsForPartialDays: true }).requests;
     const scheduleNextRetry = () => {
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       const scheduledAt = Date.now();
-      const retryAt = nextRouteRetry(selectedLegs.filter(({ key }) => !isFreshCachedLeg(routeCacheRef.current.legs[key], scheduledAt, true))
+      const retryAt = nextRouteRetry(missing(scheduledAt)
         .map(({ key }) => routeCacheRef.current.errors[key]), scheduledAt);
       if (retryAt === null) return;
       retryTimer = window.setTimeout(() => {
@@ -1661,31 +1706,27 @@ export default function Home() {
         if (!cancelled) setRouteRetryVersion((version) => version + 1);
       }, Math.max(0, retryAt - Date.now()));
     };
-    const missingLegs = selectedLegs.filter(({ key }) => {
-      const cached = routeCacheRef.current.legs[key];
-      return !isFreshCachedLeg(cached, now, true) && routeCanRun(routeCacheRef.current.errors[key], now);
-    });
+    const missingLegs = missing(now).filter(({ key }) => routeCanRun(cache.errors[key], now));
     if (!missingLegs.length) scheduleNextRetry();
     if (missingLegs.length) {
-      void mapWithConcurrency(missingLegs, ROUTE_REQUEST_CONCURRENCY, async ({ stop, destination, key }) => ({
-        stopId: stop.id,
+      void mapWithConcurrency(missingLegs, ROUTE_REQUEST_CONCURRENCY, async ({ from, to, key, includePath }) => ({
         key,
-        metric: cancelled ? null : await requestRouteLeg(stop, destination, key, pendingLegsRef.current, routeCacheRef.current.errors, true),
+        metric: cancelled ? null : await requestRouteLeg(from, to, key, pendingLegsRef.current, cache.errors, includePath),
       })).then((entries) => {
         if (cancelled) return;
         entries.forEach(({ key, metric }) => {
           if (metric) routeCacheRef.current.legs[key] = mergeCachedLeg(routeCacheRef.current.legs[key], metric);
         });
         scheduleRouteCacheSave();
+        if (entries.some(entry => entry.metric)) persistCalculatedMap(activeRoadbook, cache);
         scheduleNextRetry();
         startTransition(() => {
           setRouteCacheLegs({ ...routeCacheRef.current.legs });
           setRouteCacheVersion((version) => version + 1);
-          setSelectedRouteCacheVersion((version) => version + 1);
-          setLegMetrics((current) => ({ ...current, ...Object.fromEntries(entries.map(({ stopId, key }) => {
-            const cached = routeCacheRef.current.legs[key];
-            return [stopId, isFreshCachedLeg(cached) ? { status: "ready" as const, ...displayCachedLeg(cached) } : { status: "error" as const }];
-          })) }));
+          setLegMetrics(Object.fromEntries(selectedDay.stops.slice(0, -1).map((from, i) => {
+            const cached = cache.legs[legCacheKey(from, selectedDay.stops[i + 1])];
+            return [from.id, isFreshCachedLeg(cached) ? { status: "ready" as const, ...displayCachedLeg(cached) } : { status: "error" as const }];
+          })));
         });
       });
     }
@@ -1695,10 +1736,10 @@ export default function Home() {
     };
   // 当前天单独计算，不再被整本路书的预热队列拖住。
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [amapLoaded, readOnly, deferredSelectedDayRouteDependencyKey, routeRetryVersion, storageStatus]);
+  }, [amapLoaded, readOnly, ownerMapKey, ownerMapReady, deferredSelectedDayRouteDependencyKey, routeRetryVersion, storageStatus]);
 
   useEffect(() => {
-    if (readOnly || hasShareQuery() || !isRoadbookOverview || storageStatus === "loading") return;
+    if (readOnly || !ownerMapReady || hasShareQuery() || !isRoadbookOverview || storageStatus === "loading") return;
     let cancelled = false;
     let startTimer: number | null = null;
     let retryTimer: number | null = null;
@@ -1710,13 +1751,17 @@ export default function Home() {
 
     const warmRoutes = async () => {
       let updatesSinceRender = 0;
+      let calculated = false;
       for (const { stop, destination, key } of backgroundLegs) {
         if (cancelled) return;
         const now = Date.now();
         if (isFreshCachedLeg(routeCacheRef.current.legs[key], now) || !routeCanRun(routeCacheRef.current.errors[key], now)) continue;
         const metric = await requestRouteLeg(stop, destination, key, pendingLegsRef.current, routeCacheRef.current.errors);
         if (cancelled) return;
-        if (metric) routeCacheRef.current.legs[key] = mergeCachedLeg(routeCacheRef.current.legs[key], metric);
+        if (metric) {
+          routeCacheRef.current.legs[key] = mergeCachedLeg(routeCacheRef.current.legs[key], metric);
+          calculated = true;
+        }
         updatesSinceRender += 1;
         scheduleRouteCacheSave();
         if (updatesSinceRender >= 4) {
@@ -1728,6 +1773,7 @@ export default function Home() {
         }
       }
       if (cancelled) return;
+      if (calculated) persistCalculatedMap(activeRoadbook, routeCacheRef.current);
       if (updatesSinceRender) startTransition(() => {
         setRouteCacheLegs({ ...routeCacheRef.current.legs });
         setRouteCacheVersion((version) => version + 1);
@@ -1754,7 +1800,7 @@ export default function Home() {
       if (retryTimer !== null) window.clearTimeout(retryTimer);
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [amapLoaded, isRoadbookOverview, readOnly, deferredRoutePlanDependencyKey, selectedDay.id, routeRetryVersion, storageStatus]);
+  }, [amapLoaded, isRoadbookOverview, readOnly, ownerMapKey, ownerMapReady, deferredRoutePlanDependencyKey, selectedDay.id, routeRetryVersion, storageStatus]);
 
   function updateEditorWidth(clientX: number) {
     const workspace = workspaceRef.current;
@@ -2460,7 +2506,7 @@ export default function Home() {
     flash(replacingId ? `已把地点修改为「${result.name}」` : `已把「${result.name}」加入第 ${days.findIndex((day) => day.id === selectedDayId) + 1} 天`);
   }
 
-  async function commitRoadbooks(next: Roadbook[], successMessage: string, savedRoadbook?: Roadbook) {
+  async function commitRoadbooks(next: Roadbook[], successMessage: string, savedRoadbook?: Roadbook, deletedId?: string) {
     const saveRevision = localDraftRevisionRef.current;
     cancelPendingLocalRoadbookSave();
     localDraftDirtyRef.current = true;
@@ -2469,7 +2515,20 @@ export default function Home() {
     setStorageStatus("saving");
     try {
       const map = authUser && savedRoadbook ? cachedRoadbookMap(savedRoadbook, routeCacheRef.current) : undefined;
-      const saved = await saveRemoteRoadbooks(next, map);
+      const saved = await saveRemoteRoadbooks(next, map, deletedId);
+      if (saved && authUser && storageScopeRef.current === storageScope) {
+        const known = listedCloudBooksRef.current;
+        for (const book of next) {
+          // A newly published local book already has this device's map. Its
+          // first GET on another edge can still return a stale 404.
+          if (known && !known.has(book.id)) hydratedMapsRef.current.add(JSON.stringify([storageScope, book.id]));
+        }
+        listedCloudBooksRef.current = new Set(next.map(book => book.id));
+        if (ownerMapKey && hydratedMapsRef.current.has(ownerMapKey)) {
+          setOwnerMapRead(current => current?.key === ownerMapKey && current.status === "draft"
+            ? { key: ownerMapKey, status: "ready" } : current);
+        }
+      }
       if (saved && localDraftRevisionRef.current === saveRevision) {
         saveRoadbooks(next, false, storageScope);
         localDraftDirtyRef.current = false;
@@ -2551,7 +2610,7 @@ export default function Home() {
       rememberActiveRoadbook(replacement.id, storageScope);
       setSelectedDayId(replacement.days[0]?.id ?? "");
     }
-    void commitRoadbooks(next, `「${target.title}」已删除并同步到云端`);
+    void commitRoadbooks(next, `「${target.title}」已删除并同步到云端`, undefined, id);
   }
 
   function copyRoadbook(title: string) {
@@ -2570,7 +2629,7 @@ export default function Home() {
   }
 
   async function exportPdf() {
-    if (preparingPrintRef.current || storageStatus === "loading") return;
+    if (preparingPrintRef.current || !ownerMapReady || storageStatus === "loading") return;
     preparingPrintRef.current = true;
     setPrintProgress({ completed: 0, total: 0 });
     const roadbook = activeRoadbook;
@@ -2597,7 +2656,6 @@ export default function Home() {
         saveRouteCache(cache, scope);
         setRouteCacheLegs({ ...cache.legs });
         setRouteCacheVersion((version) => version + 1);
-        setSelectedRouteCacheVersion((version) => version + 1);
       }
       if (prepared.missingCount && !adminReader) {
         flash(sharedSnapshot
@@ -2628,6 +2686,7 @@ export default function Home() {
   }
 
   async function prepareSnapshotRoutes(snapshot: SharedSnapshot): Promise<SharedSnapshot | null> {
+    if (snapshot.roadbook.id === bookId && !ownerMapReady) return null;
     const cache = routeCacheRef.current;
     const scope = storageScope;
     const current = () => cache === routeCacheRef.current && scope === storageScopeRef.current;
@@ -2720,7 +2779,7 @@ export default function Home() {
       }
       return;
     }
-    if (isPreparingShare) return;
+    if (isPreparingShare || !ownerMapReady) return;
     const customAlias = window.prompt("给分享链接起个好记的别名，支持中文、英文和数字；留空会自动生成。", "");
     if (customAlias === null) return;
     setIsPreparingShare(true);
@@ -2862,6 +2921,45 @@ export default function Home() {
     setShowAdminLibrary(open);
   }
 
+  async function copyFromAdminLibrary(source: { ownerId: string; id: string }, requestId: string) {
+    if (authUser?.username !== "admin" || readOnly) throw new Error("请使用管理员账号重新登录。");
+    const query = new URLSearchParams({ ownerId: source.ownerId, roadbookId: source.id });
+    const response = await fetch(`/api/admin/roadbooks/copy?${query}`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ requestId }), cache: "no-store",
+    }).catch(() => { throw new Error("暂时无法连接云端，请重试。"); });
+    if (response.status === 401 || response.status === 403) throw new Error("请使用管理员账号重新登录。");
+    if (response.status === 404) throw new Error("原路书已不存在，请刷新列表。");
+    if (!response.ok) throw new Error("暂时无法复制这本路书，请重试。");
+    const data = await response.json() as ReadOnlyRoadbook;
+    const [roadbook] = normalizeRoadbookDates([data.roadbook]);
+    if (roadbook?.id !== "roadbook-copy-" + requestId || !data.legs || storageScope !== storageScopeRef.current) {
+      throw new Error("无法读取副本，请重试。");
+    }
+    hydrateRecordedMap({ ...data, roadbook }, routeCacheRef.current);
+    hydratedMapsRef.current.add(JSON.stringify([storageScope, roadbook.id]));
+    setRouteCacheLegs({ ...routeCacheRef.current.legs });
+    setRouteCacheVersion(version => version + 1);
+    saveRouteCache(routeCacheRef.current, storageScope);
+
+    // The server only appended this copy. Keep the admin's unrelated local
+    // drafts and last confirmed cloud baseline exactly as they were.
+    const prepend = (books: Roadbook[]) => [roadbook, ...books.filter(book => book.id !== roadbook.id)];
+    flushScheduledRoadbookSave();
+    const next = prepend(roadbooks);
+    const dirty = localDraftDirtyRef.current;
+    if (dirty) {
+      const baseline = loadSyncedRoadbooks(storageScope);
+      if (baseline.length) saveSyncedRoadbooks(prepend(baseline), storageScope);
+    }
+    if (pendingCloudRoadbooksRef.current) pendingCloudRoadbooksRef.current = prepend(pendingCloudRoadbooksRef.current);
+    saveRoadbooks(next, dirty, storageScope);
+    setRoadbooksState(next);
+    openImportedRoadbook(roadbook);
+    toggleAdminLibrary(false);
+    flash(`已复制到我的路书「${roadbook.title}」`);
+  }
+
   function openAdminUsers() {
     if (readOnly || authUser?.username !== "admin") return;
     setShowAdminUsers(true);
@@ -2974,7 +3072,7 @@ export default function Home() {
               <div className="title-row"><input readOnly={readOnly} aria-label={readOnly ? "当天标题" : "编辑当天标题"} value={selectedDay.title} onChange={(event) => updateSelectedDay((day) => ({ ...day, title: event.target.value }))} />{!readOnly && <span className="edit-hint">↗</span>}</div>
               <input className="subtitle-input" readOnly={readOnly} aria-label={readOnly ? "当天副标题" : "编辑当天副标题"} value={selectedDay.subtitle} onChange={(event) => updateSelectedDay((day) => ({ ...day, subtitle: event.target.value }))} />
             </div>
-            <div className="editor-actions">{!readOnly && <button className="ghost-button" type="button" onClick={() => openPlaceSearch()}>＋ 添加地点</button>}{!readOnly && <button className="ghost-button" type="button" onClick={() => setShowCopyRoadbook(true)}>⧉ 复制当前路书</button>}<button className="export-button" type="button" disabled={printProgress !== null || storageStatus === "loading"} aria-busy={printProgress !== null} onClick={() => void exportPdf()}>{printProgress ? `正在准备打印${printProgress.total ? ` ${printProgress.completed}/${printProgress.total}` : ""}…` : "↗ 导出 PDF"}</button>{!readOnly && <button className="share-button" type="button" disabled={isPreparingShare} onClick={() => void shareRoadbook()}>{isPreparingShare ? "正在补齐全程路线…" : "↗ 分享路书"}</button>}{readOnly && !adminReader && <button className="share-button" type="button" onClick={() => void shareRoadbook()}>↗ 复制分享链接</button>}{!readOnly && <button className="primary-button" type="button" onClick={saveTrip}>保存路书 <span>⌘ S</span></button>}<a className="mobile-navigation-button" href={amapNavigationUrl(selectedDay.stops)} onClick={(event) => navigateWithAmapApp(event, selectedDay.stops)} target="_blank" rel="noreferrer">↗ 高德导航</a></div>
+            <div className="editor-actions">{!readOnly && <button className="ghost-button" type="button" onClick={() => openPlaceSearch()}>＋ 添加地点</button>}{!readOnly && <button className="ghost-button" type="button" onClick={() => setShowCopyRoadbook(true)}>⧉ 复制当前路书</button>}<button className="export-button" type="button" disabled={printProgress !== null || !ownerMapReady || storageStatus === "loading"} aria-busy={printProgress !== null} onClick={() => void exportPdf()}>{printProgress ? `正在准备打印${printProgress.total ? ` ${printProgress.completed}/${printProgress.total}` : ""}…` : "↗ 导出 PDF"}</button>{!readOnly && <button className="share-button" type="button" disabled={isPreparingShare || !ownerMapReady} onClick={() => void shareRoadbook()}>{isPreparingShare ? "正在补齐全程路线…" : "↗ 分享路书"}</button>}{readOnly && !adminReader && <button className="share-button" type="button" onClick={() => void shareRoadbook()}>↗ 复制分享链接</button>}{!readOnly && <button className="primary-button" type="button" onClick={saveTrip}>保存路书 <span>⌘ S</span></button>}<a className="mobile-navigation-button" href={amapNavigationUrl(selectedDay.stops)} onClick={(event) => navigateWithAmapApp(event, selectedDay.stops)} target="_blank" rel="noreferrer">↗ 高德导航</a></div>
           </div>
 
           <div className="stats-strip"><div className="date-stat"><span className="stat-label">当日日期</span><input className="departure-date" readOnly={readOnly} disabled={readOnly} type="date" value={selectedDayDateValue} aria-label={readOnly ? "当日日期" : "修改当日日期"} onInput={(event) => updateSelectedDayDate(event.currentTarget.value)} /></div><div><span className="stat-label">总里程</span><strong>{routeDistance}</strong></div><div><span className="stat-label">预计驾驶</span><strong>{routeDuration}</strong></div><div><span className="stat-label">游玩停留</span><strong>{dayStaySeconds ? formatDuration(dayStaySeconds) : "未安排"}</strong></div><div><span className="stat-label">预计结束</span><strong>{dayEndTime || "待规划"}</strong></div><div><span className="stat-label">当日高速费</span><strong>{routeSummary?.tolls !== undefined ? formatTolls(routeSummary.tolls) : readOnly ? "未记录" : selectedDayHasRouteError ? "正在重试…" : amapLoaded ? "计算中…" : "待获取"}</strong></div><div className="cumulative-toll-stat"><span className="stat-label">截至当前累计高速费</span><button className="cumulative-toll-button" type="button" onClick={() => setShowCumulativeTolls(true)} aria-haspopup="dialog">{cumulativeTollsComplete ? `${formatTolls(cumulativeTollsAmount)} · 查看` : readOnly ? "未记录 · 查看" : selectedDayHasRouteError ? "正在重试… · 查看" : amapLoaded ? "计算中…" : "点击计算"}</button></div><div className="cumulative-distance-stat"><span className="stat-label">截至当前累计总里程</span><strong>{cumulativeDistanceSummary.complete ? formatKilometers(cumulativeDistanceSummary.distance) : readOnly ? "未完整记录" : selectedDayHasRouteError ? "正在重试…" : amapLoaded ? "计算中…" : "待连接高德"}</strong></div></div>
@@ -3046,8 +3144,8 @@ export default function Home() {
               {mapMarkerStops.map((stop, index) => { const point = adminReader ? sharedMapProjection.markers[index] ?? { x: 50, y: 50 } : mapRoutePaths.length > 0 ? sharedMapProjection.markers[index] : { x: 18 + (index * 29), y: 66 - (index * 17) }; return <div key={`${stop.id}-${index}`} className={`fallback-marker ${isRoadbookOverview ? "overview-marker" : ""}`} style={{ left: `${point.x}%`, top: `${point.y}%` }}><span>{stop.mapLabel ?? index + 1}</span>{!isRoadbookOverview && <label>{stop.name}</label>}</div>; })}
               {!adminReader && <div className="map-coordinates"><span>30°03′N</span><span>101°58′E</span></div>}
               <div className="map-compass">N<br /><span>✦</span></div>
-              {isRoadbookOverview && <div className="snapshot-map-badge">{adminReader ? `全程 ${days.length} 天 · ${mapRoutePaths.length ? "显示已记录轨迹" : "仅有停靠点坐标"}` : mapRoutePaths.length === days.length ? `全程 ${days.length} 天 · 路线已完整记录` : `全程 ${days.length} 天 · ${days.length - mapRoutePaths.length} 天路线未记录`}</div>}
-              {!settings.jsKey && !readOnly && <div className="map-message"><span className="map-message-icon">⌖</span><strong>接入高德地图，查看真实路线</strong><p>当前分享页暂时无法加载高德地图底图。</p><button type="button" onClick={() => setShowSettings(true)}>去设置 Key <span>→</span></button></div>}
+              {isRoadbookOverview && <div className="snapshot-map-badge">{adminReader ? `全程 ${days.length} 天 · ${mapRoutePaths.length ? "显示已记录轨迹" : "仅有停靠点坐标"}` : !missingPathDays ? `全程 ${days.length} 天 · 路线已完整记录` : `全程 ${days.length} 天 · ${missingPathDays} 天路线未完整记录`}</div>}
+              {!settings.jsKey && !readOnly && !mapRoutePaths.length && <div className="map-message"><span className="map-message-icon">⌖</span><strong>接入高德地图，查看真实路线</strong><p>当前分享页暂时无法加载高德地图底图。</p><button type="button" onClick={() => setShowSettings(true)}>去设置 Key <span>→</span></button></div>}
             </div>
             <div className="map-host" ref={mapContainer} />
           </div>
@@ -3060,7 +3158,7 @@ export default function Home() {
       {showLibrary && <RoadbookLibraryModal roadbooks={roadbooks} activeRoadbookId={activeRoadbookId} onClose={() => setShowLibrary(false)} onSelect={openRoadbook} onCreate={createRoadbook} onDelete={deleteRoadbook} />}
       {showCopyRoadbook && <CopyRoadbookModal sourceTitle={activeRoadbook.title} onClose={() => setShowCopyRoadbook(false)} onSave={copyRoadbook} />}
       {showShareManager && <ShareManagerModal links={shareLinks} editableRoadbooks={roadbooks} loadState={shareHistoryState} importingShareKey={importingShareKey} renewingShareToken={renewingShareToken} repairingShareToken={repairingShareToken} onRepair={repairShareRoutes} onRenew={renewShareLink} onClose={() => setShowShareManager(false)} onRefresh={() => void refreshShareLinks()} onCopy={(link) => void copyShareLink(link)} onRevoke={(link) => void revokeShareLink(link)} onImport={importShareAsEditable} onImportAll={importAllSharesAsEditable} onOpen={openShareEditableSource} />}
-      {showAdminLibrary && authUser?.username === "admin" && !readOnly && <AdminRoadbookLibrary onClose={() => toggleAdminLibrary(false)} />}
+      {showAdminLibrary && authUser?.username === "admin" && !readOnly && <AdminRoadbookLibrary onClose={() => toggleAdminLibrary(false)} onCopy={copyFromAdminLibrary} canCopy={authReady && storageStatus !== "loading" && storageStatus !== "saving"} />}
       {showAdminUsers && <AdminUsersModal users={adminUsers} isLoading={isLoadingAdminUsers} error={adminUsersError} deletingUserId={deletingAdminUserId} onClose={() => setShowAdminUsers(false)} onRefresh={() => void loadAdminUsers()} onDelete={(user) => void deleteAdminUser(user)} />}
       {showAddPlace && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && closePlaceSearch()}><div className="modal-card add-modal"><div className="modal-head"><div><span className="eyebrow">{editingStopId ? "EDIT A PLACE" : "ADD A PLACE"}</span><h2>{editingStopId ? "修改这个地点" : "把想去的地方放进来"}</h2></div><button type="button" className="modal-close" onClick={closePlaceSearch}>×</button></div><div className="search-box"><span>⌕</span><input value={query} placeholder="搜索景点、餐厅或酒店" onChange={(event) => { setQuery(event.target.value); schedulePlaceSearch(event.target.value); }} onKeyDown={(event) => event.key === "Enter" && (event.preventDefault(), searchPlacesImmediately(event.currentTarget.value))} /><button type="button" onClick={() => searchPlacesImmediately()}>搜索</button></div><div className="search-results">{searchResults.length ? searchResults.map((result) => <button className="search-result" type="button" key={result.id} title={editingStopId ? "修改地点" : "添加地点"} aria-label={`${editingStopId ? "修改为" : "添加"}${result.name}`} onClick={() => addSearchResult(result)}><span className="result-pin">⌖</span><span><strong>{result.name}</strong><small>{formatSearchResultMeta(result)}</small></span><span className={`result-add ${editingStopId ? "edit-result-icon" : ""}`} aria-hidden="true">{editingStopId ? "✎" : "＋"}</span></button>) : <div className="empty-results"><span>⌖</span><p>{query ? "正在结合当前行程位置搜索，或按回车立即搜索" : editingStopId ? "搜索并选择新的地点" : "搜索一个地点，加入第 " + (days.findIndex((day) => day.id === selectedDayId) + 1) + " 天"}</p></div>}</div><div className="modal-foot">{editingStopId ? "选择搜索结果后会替换原地点，行程类型、出发时间和备注会保留。" : "搜索会结合当天行程位置、城市和全国结果，并优先显示名称最匹配的地点。"}</div></div></div>}
 
@@ -3068,6 +3166,7 @@ export default function Home() {
 
       {showSettings && <SettingsModal settings={settings} onClose={() => setShowSettings(false)} onSave={saveSettings} />}
       {showToast && <div className="toast"><span>✓</span>{showToast}</div>}
+      {ownerMapError && <button className="map-error" type="button" onClick={() => setOwnerMapAttempt(attempt => attempt + 1)}>云端地图读取失败，已暂停算路。点击重试</button>}
       {mapError && <button className="map-error" type="button" onClick={() => setMapError("")}>{mapError} <span>×</span></button>}
     </main>
   );

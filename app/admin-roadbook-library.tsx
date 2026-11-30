@@ -5,8 +5,16 @@ import type { AdminRoadbookSummary } from "../worker/index";
 
 type LibraryPage = { roadbooks: AdminRoadbookSummary[]; nextCursor: string | null };
 
-export function AdminRoadbookLibrary({ onClose }: { onClose: () => void }) {
+export function AdminRoadbookLibrary({ onClose, onCopy, canCopy }: {
+  onClose: () => void;
+  onCopy: (book: AdminRoadbookSummary, requestId: string) => Promise<void>;
+  canCopy: boolean;
+}) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const copyInProgress = useRef(false);
+  const copyRequestIds = useRef(new Map<string, string>());
+  const [copying, setCopying] = useState("");
+  const [copyError, setCopyError] = useState<{ key: string; text: string } | null>(null);
   const [request, setRequest] = useState<{ cursor: string | null }>({ cursor: null });
   const [page, setPage] = useState<LibraryPage>({ roadbooks: [], nextCursor: null });
   const [loading, setLoading] = useState(true);
@@ -53,6 +61,24 @@ export function AdminRoadbookLibrary({ onClose }: { onClose: () => void }) {
     setRequest({ cursor });
   }
 
+  async function copy(book: AdminRoadbookSummary, key: string) {
+    if (!canCopy || copyInProgress.current) return;
+    copyInProgress.current = true;
+    setCopying(key);
+    setCopyError(null);
+    try {
+      const requestId = copyRequestIds.current.get(key) ?? crypto.randomUUID();
+      copyRequestIds.current.set(key, requestId);
+      await onCopy(book, requestId);
+      copyRequestIds.current.delete(key);
+    } catch (cause) {
+      setCopyError({ key, text: cause instanceof Error ? cause.message : "复制失败，请重试。" });
+    } finally {
+      copyInProgress.current = false;
+      setCopying("");
+    }
+  }
+
   const groups = new Map<string, AdminRoadbookSummary[]>();
   for (const book of page.roadbooks) {
     const group = groups.get(book.ownerId);
@@ -61,7 +87,7 @@ export function AdminRoadbookLibrary({ onClose }: { onClose: () => void }) {
   }
 
   return (
-    <dialog ref={dialog} className="modal-card admin-library-modal" aria-labelledby="admin-library-title" onCancel={onClose}>
+    <dialog ref={dialog} className="modal-card admin-library-modal" aria-labelledby="admin-library-title" onCancel={event => copyInProgress.current ? event.preventDefault() : onClose()}>
       <div className="modal-head">
         <div>
           <h2 id="admin-library-title">全部路书</h2>
@@ -69,21 +95,32 @@ export function AdminRoadbookLibrary({ onClose }: { onClose: () => void }) {
             <p className="admin-library-count">{page.nextCursor ? "已加载 " : ""}{page.roadbooks.length} 条云端路书 · {groups.size} 个账号</p>
           )}
         </div>
-        <button className="modal-close" type="button" onClick={onClose} aria-label="关闭全部路书">×</button>
+        <button className="modal-close" type="button" disabled={!!copying} onClick={onClose} aria-label="关闭全部路书">×</button>
       </div>
       <div className="admin-library-list">
         {Array.from(groups, ([ownerId, books]) => (
           <section key={ownerId} className="admin-library-group">
             <h3>{books[0].username}</h3>
-            {books.map(book => (
-              <a className="roadbook-item" key={book.id} href={"/?" + new URLSearchParams({ adminRoadbook: book.id, ownerId })}>
-                <span className="roadbook-item-copy">
-                  <strong>{book.title}</strong>
-                  <small>{[book.region, book.startDate, `${book.dayCount} 天`, `${book.stopCount} 个地点`].filter(Boolean).join(" · ")}</small>
-                </span>
-                <span className="roadbook-item-arrow" aria-hidden="true">查看 →</span>
-              </a>
-            ))}
+            {books.map(book => {
+              const key = JSON.stringify([ownerId, book.id]);
+              return (
+                <div key={book.id}>
+                  <div className="roadbook-item admin-library-book">
+                    <span className="roadbook-item-copy">
+                      <strong>{book.title}</strong>
+                      <small>{[book.region, book.startDate, `${book.dayCount} 天`, `${book.stopCount} 个地点`].filter(Boolean).join(" · ")}</small>
+                    </span>
+                    <button type="button" className="admin-library-copy" disabled={!canCopy || !!copying} aria-label={`复制当前路书「${book.title}」`} onClick={() => void copy(book, key)}>
+                      {copying === key ? "正在复制…" : "复制当前路书"}
+                    </button>
+                    <a className="roadbook-item-arrow" aria-label={`查看「${book.title}」`} aria-disabled={!!copying}
+                      onClick={event => { if (copyInProgress.current) event.preventDefault(); }}
+                      href={"/?" + new URLSearchParams({ adminRoadbook: book.id, ownerId })}>查看 →</a>
+                  </div>
+                  {copyError?.key === key && <p className="admin-library-copy-error" role="alert">{copyError.text}</p>}
+                </div>
+              );
+            })}
           </section>
         ))}
         {loading && <p className="admin-library-message" role="status">正在读取路书…</p>}

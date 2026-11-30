@@ -1,13 +1,14 @@
-import { combineRoutePaths, hasDrawableRoutePath, type RoutePathPoint } from "./route-path.ts";
+import { combineRoutePaths, joinRecordedSegments, hasDrawableRoutePath, type RoutePathPoint } from "./route-path.ts";
 import { fillMissingShareRoutes, hasDetailedSharePath, isNavigableShareStop } from "./share-routes.ts";
 
 type RouteStop = { id: string; lng: number; lat: number };
 type MapMetric = { distance?: number; duration?: number; tolls?: number };
 type CachedRoute = Omit<MapMetric, "tolls"> & { tolls?: number | null; path?: RoutePathPoint[] };
-export type CachedLeg = CachedRoute & { cachedAt: number };
+export type CachedLeg = CachedRoute & { cachedAt: number; recorded?: boolean };
 
 export function mergeCachedLeg(previous: CachedLeg | undefined, next: CachedLeg): CachedLeg {
   if (!previous) return next;
+  if (previous.recorded) return { ...previous, path: hasDrawableRoutePath(next.path) ? next.path : previous.path };
   return { ...next, path: hasDrawableRoutePath(next.path) ? next.path : previous.path,
     tolls: next.tolls ?? previous.tolls ?? null };
 }
@@ -19,7 +20,8 @@ export function cachedRoadbookMap(
   roadbook: { id: string; days: { stops: RouteStop[] }[] },
   cache: { legs: Record<string, CachedRoute>; paths: Record<string, RoutePathPoint[]> },
 ) {
-  const { legs, paths } = planShareRoutes(roadbook.days, { legs: {} }, key => cache.legs[key], cache.paths);
+  const { legs, paths } = planShareRoutes(roadbook.days, { legs: {} }, key => cache.legs[key], cache.paths,
+    { joinPaths: joinRecordedSegments, includePathsForPartialDays: true });
   if (!Object.keys(legs).length && !Object.keys(paths).length) return undefined;
   return { roadbookId: roadbook.id, legs, paths };
 }
@@ -36,6 +38,75 @@ export function recordedDayPaths(stops: RouteStop[], paths: SnapshotRoutes["path
     const pair = [stops[index], stop];
     const path = paths[routeCacheKey(pair)];
     return hasDetailedSharePath(path, pair) ? [path] : [];
+  });
+}
+
+// Some old maps only kept a whole-day polyline. Split it when the intermediate
+// waypoint actually occurs in that line; do not guess where a loop or a
+// sparsely sampled route passed a stop.
+function recordedLegSlices(stops: RouteStop[], path: RoutePathPoint[] | undefined) {
+  const slices = new Map<string, RoutePathPoint[]>();
+  if (stops.length < 3 || !stops.every(isNavigableShareStop) || !hasDetailedSharePath(path, stops)) return slices;
+  const cuts = stops.map((stop, i) => {
+    if (!i) return 0;
+    if (i === stops.length - 1) return path.length - 1;
+    const match = (p: RoutePathPoint) => Math.abs(p[0] - stop.lng) <= 0.00001 && Math.abs(p[1] - stop.lat) <= 0.00001;
+    const at = path.findIndex(match);
+    return at >= 0 && path.findLastIndex(match) === at ? at : -1;
+  });
+  for (let i = 1; i < stops.length; i++) {
+    const begin = cuts[i - 1], end = cuts[i];
+    if (begin < 0 || end <= begin || cuts.slice(0, i - 1).some(cut => cut >= begin)
+      || cuts.slice(i + 1).some(cut => cut >= 0 && cut <= end)) continue;
+    const pair = [stops[i - 1], stops[i]];
+    const segment = path.slice(begin, end + 1);
+    if (hasDetailedSharePath(segment, pair)) slices.set(routeCacheKey(pair), segment);
+  }
+  return slices;
+}
+
+// Index the saved itinerary by directed coordinates. A local draft can keep its
+// stop IDs after moving or reordering a stop, so IDs alone cannot seed the editor.
+export function hydrateRecordedMap(
+  snapshot: SnapshotRoutes & { roadbook: { days: { stops: RouteStop[] }[] } },
+  cache: { legs: Record<string, CachedLeg>; paths: Record<string, RoutePathPoint[]> },
+) {
+  const validated = fillMissingShareRoutes({ roadbook: snapshot.roadbook, legs: {}, paths: {} } as typeof snapshot, snapshot);
+  Object.assign(cache.paths, validated.paths);
+  for (const { stops } of snapshot.roadbook.days) {
+    const slices = stops.every(isNavigableShareStop)
+      ? recordedLegSlices(stops, validated.paths?.[routeCacheKey(stops)]) : undefined;
+    for (let i = 1; i < stops.length; i++) {
+      const from = stops[i - 1], to = stops[i];
+      if (!isNavigableShareStop(from) || !isNavigableShareStop(to)) continue;
+      const key = legCacheKey(from, to);
+      const pair = [from, to];
+      const path = snapshot.paths?.[routeCacheKey(pair)] ?? slices?.get(routeCacheKey(pair));
+      const metric = validated.legs[from.id];
+      if (!metric && !hasDetailedSharePath(path, pair)) continue;
+      const existing = cache.legs[key];
+      cache.legs[key] = {
+        distance: metric?.distance ?? existing?.distance,
+        duration: metric?.duration ?? existing?.duration,
+        tolls: metric?.tolls ?? existing?.tolls,
+        path: hasDetailedSharePath(path, pair) ? path : existing?.path,
+        cachedAt: Date.now(),
+        recorded: usable(metric?.distance) && usable(metric?.duration) && usable(metric?.tolls),
+      };
+    }
+  }
+}
+
+export function editorDayPaths(
+  stops: RouteStop[], paths: Record<string, RoutePathPoint[]>, legs: Record<string, CachedLeg>,
+) {
+  if (stops.length < 2) return [];
+  const dayPath = paths[routeCacheKey(stops)];
+  if (hasDetailedSharePath(dayPath, stops)) return [dayPath];
+  return stops.slice(1).flatMap((to, index) => {
+    const from = stops[index], pair = [from, to];
+    const segment = [paths[routeCacheKey(pair)], legs[legCacheKey(from, to)]?.path].find(p => hasDetailedSharePath(p, pair));
+    return segment ? [segment] : [];
   });
 }
 

@@ -1,6 +1,6 @@
 import { legCacheKey, planShareRoutes, routeCacheKey, sampleRoutePath } from "./prepare-share-routes.ts";
 import { hasCompletePrivateRoadbookMap, hasDetailedSharePath, isNavigableShareStop } from "./share-routes.ts";
-import type { RoutePathPoint } from "./route-path.ts";
+import { joinRecordedSegments, type RoutePathPoint } from "./route-path.ts";
 
 type Stop = { id: string; lng: number; lat: number };
 type Metric = { distance?: number; duration?: number; tolls?: number };
@@ -8,23 +8,6 @@ export type RecordedMap = { legs: Record<string, Metric>; paths?: Record<string,
 export type RepairSnapshot = RecordedMap & { roadbook: { id: string; title: string; days: { stops: Stop[] }[] } };
 type Route = { distance: number; duration: number; tolls?: number | null; path?: RoutePathPoint[] };
 type Segment = ReturnType<typeof planShareRoutes<Stop>>["requests"][number];
-
-function joinRecordedSegments(segments: (RoutePathPoint[] | undefined)[]) {
-  const joined: RoutePathPoint[] = [];
-  for (const segment of segments) {
-    if (!segment || segment.length < 2) return [];
-    const previous = joined.at(-1);
-    const first = segment[0];
-    if (previous) {
-      const longitudeScale = Math.cos((first[1] + previous[1]) * Math.PI / 360);
-      const gapMetres = 111_195 * Math.hypot((first[0] - previous[0]) * longitudeScale, first[1] - previous[1]);
-      if (gapMetres > 1) return [];
-    }
-    const duplicate = previous && previous[0] === first[0] && previous[1] === first[1];
-    for (let i = duplicate ? 1 : 0; i < segment.length; i++) joined.push(segment[i]);
-  }
-  return joined;
-}
 
 export function planAdminMap(snapshot: RepairSnapshot, results = new Map<string, Route>()) {
   const dayPaths: Record<string, RoutePathPoint[]> = {};

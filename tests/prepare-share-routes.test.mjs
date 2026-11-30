@@ -133,3 +133,34 @@ test("a later basic map response preserves the detailed geometry and toll alread
   const updated = { ...later, path: path.slice(0, 3), tolls: 0 };
   assert.deepEqual(mergeCachedLeg(detailed, updated), updated);
 });
+
+test("owner hydration reuses a full-day archive across devices and only requests a changed directed leg", async () => {
+  const { hydrateRecordedMap, editorDayPaths } = await import("../app/prepare-share-routes.ts");
+  const metrics = { a: { distance: 100, duration: 20, tolls: 0 }, b: { distance: 22, duration: 8, tolls: 1 } };
+  const cache = { legs: {}, paths: {} };
+  hydrateRecordedMap({ roadbook: { days }, legs: metrics, paths: { [dayKey]: path } }, cache);
+  const plan = stops => planShareRoutes([{ stops }], { legs: {} }, key => cache.legs[key], cache.paths);
+  assert.deepEqual(plan([a, b, c]).requests, []);
+  assert.deepEqual(editorDayPaths([a, b, c], cache.paths, cache.legs), [path]);
+  assert.deepEqual(plan([a, b, c]).legs, metrics);
+  const moved = { ...c, lng: 116.4 };
+  assert.deepEqual(plan([a, b, moved]).requests.map(s => s.key), [legCacheKey(b, moved)]);
+  assert.deepEqual(editorDayPaths([a, b, moved], cache.paths, cache.legs), [path.slice(0, 3)]);
+  assert.deepEqual(plan([b, a]).requests.map(s => s.key), [legCacheKey(b, a)]);
+});
+
+test("the editor draws individually saved paths across gaps and never assigns an ambiguous stop's metric", async () => {
+  const { hydrateRecordedMap, editorDayPaths } = await import("../app/prepare-share-routes.ts");
+  const first = path.slice(0, 3), second = [[b.lng + 0.002, b.lat], ...path.slice(3)];
+  const archived = { [routeCacheKey([a, b])]: first, [routeCacheKey([b, c])]: second };
+  const cache = { legs: {}, paths: {} };
+  const book = { id: "book", days: [...days, { stops: [a, c] }] };
+  hydrateRecordedMap({ roadbook: book, legs: { a: { distance: 24 }, b: { distance: 0, duration: 0, tolls: 0 } }, paths: archived }, cache);
+  assert.equal(cache.legs[legCacheKey(a, b)]?.distance, undefined);
+  assert.equal(cache.legs[legCacheKey(a, c)]?.distance, undefined);
+  assert.deepEqual(editorDayPaths([a, b, c], cache.paths, cache.legs), [first, second]);
+  assert.deepEqual(cachedRoadbookMap(book, cache).paths, archived);
+  const afterFetch = mergeCachedLeg(cache.legs[legCacheKey(b, c)], { distance: 23, duration: 2, tolls: 1, cachedAt: Date.now(), path: second });
+  assert.equal(afterFetch.distance, 0);
+  assert.equal(afterFetch.tolls, 0);
+});

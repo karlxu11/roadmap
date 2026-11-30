@@ -4,6 +4,7 @@ import handler from "vinext/server/app-router-entry";
 import { daxinganlingDays, initialDays as importedInitialDays, tibetDays } from "../app/roadbook-data";
 import { readMapResult, storeMapResult } from "./map-cache";
 import { isNavigableShareStop } from "../app/share-routes";
+import { copyAdminRoadbook, deleteAdminCopy, includeAdminCopies, isAdminCopyId, saveAdminCopyEdits } from "./admin-roadbook-copy";
 import { deletePrivateRoadbookMap, isSavedRoadbookMap, mapTargetsBook, matchesMapBook, ownerMapPrefix, savePrivateRoadbookMap } from "./private-roadbook-map";
 import { manageShares, readArchivedRoadbookMap, readPublicShare, revokeUserShares, sharePageAvailable } from "./shares";
 import { inputTipsToPois, rankAmapPois } from "./amap-search";
@@ -227,7 +228,12 @@ function envAmapCredentials(env: Env): AMapCredentials {
 }
 
 function getAmapCredentials(env: Env, user?: SessionUserRecord | null) {
-  return user?.amap ?? envAmapCredentials(env);
+  if (!user) return envAmapCredentials(env);
+  return {
+    jsKey: trimCredential(user.amap?.jsKey),
+    securityCode: trimCredential(user.amap?.securityCode),
+    webKey: trimCredential(user.amap?.webKey),
+  };
 }
 
 function userByUsernameKey(username: string) {
@@ -496,7 +502,7 @@ function userRoadbookStorageKey(userId: string) {
   return `${ROADBOOK_USER_STORAGE_PREFIX}${userId}`;
 }
 
-async function readRoadbookLibrary(kv: KVNamespace, owner?: Pick<UserRecord, "id" | "username"> | null) {
+async function storedRoadbookLibrary(kv: KVNamespace, owner?: Pick<UserRecord, "id" | "username"> | null) {
   let books = await kv.get(owner ? userRoadbookStorageKey(owner.id) : ROADBOOK_STORAGE_KEY, "json");
   // Installations upgraded from single-account mode can still have the
   // admin's library under the original key. An explicitly empty library wins.
@@ -504,6 +510,11 @@ async function readRoadbookLibrary(kv: KVNamespace, owner?: Pick<UserRecord, "id
     books = await kv.get(ROADBOOK_STORAGE_KEY, "json");
   }
   return Array.isArray(books) ? books : null;
+}
+
+async function readRoadbookLibrary(kv: KVNamespace, owner?: Pick<UserRecord, "id" | "username"> | null, selectedId?: string) {
+  const books = await storedRoadbookLibrary(kv, owner);
+  return owner?.username === ADMIN_USERNAME ? includeAdminCopies(kv, owner.id, books, selectedId) : books;
 }
 
 async function drivingRoute(params: URLSearchParams, env: Env, currentUser: SessionUserRecord | null, webServiceKey: string, privateRepair = false) {
@@ -583,6 +594,39 @@ async function repairOwnerLeg(request: Request, env: Env, owner: UserRecord, boo
   return drivingRoute(params, env, owner, key, true);
 }
 
+async function ownerRoadbookMap(request: Request, url: URL, env: Env, user: SessionUserRecord | null) {
+  const headers = { "Cache-Control": "private, no-store" };
+  const error = (status: number, reason: string) => Response.json({ ok: false, error: reason }, { status, headers });
+  const kv = env.ROADBOOK_KV;
+  if (!kv) return error(503, "storage_unconfigured");
+  if (!user) return error(401, "unauthorized");
+  if (request.method !== "GET" && request.method !== "PUT") {
+    return Response.json({ ok: false, error: "method_not_allowed" }, { status: 405, headers: { ...headers, Allow: "GET, PUT" } });
+  }
+  const roadbookId = url.searchParams.get("roadbookId");
+  if (!roadbookId || url.searchParams.has("ownerId")) return error(400, "invalid_roadbook");
+  try {
+    const books = await readRoadbookLibrary(kv, user, roadbookId);
+    const matches = books?.filter(book => book?.id === roadbookId) ?? [];
+    const roadbook = matches[0];
+    if (!roadbook) return error(404, "roadbook_not_found");
+    if (matches.length !== 1 || !Array.isArray(roadbook.days)) return error(409, "roadbook_changed");
+    if (request.method === "PUT") {
+      const draft = await request.json<{ roadbook?: unknown; legs?: unknown; paths?: unknown }>().catch(() => null);
+      if (!draft) return error(400, "invalid_map");
+      if (!matchesMapBook(draft.roadbook, roadbook)) return error(409, "roadbook_changed");
+      const map = { roadbookId, legs: draft.legs, paths: draft.paths };
+      if (!isSavedRoadbookMap(map) || !mapTargetsBook(map, roadbook)) return error(400, "invalid_map");
+      const saved = await savePrivateRoadbookMap(kv, user.id, roadbook, map);
+      return Response.json({ ok: true, roadbook, legs: saved.legs, paths: saved.paths }, { headers });
+    }
+    const map = await readArchivedRoadbookMap(kv, user.id, roadbook, { requireSuccessfulRead: true });
+    return Response.json({ ok: true, roadbook, ...map }, { headers });
+  } catch {
+    return error(503, "storage_unavailable");
+  }
+}
+
 async function adminRoadbooks(request: Request, url: URL, env: Env, currentUser: SessionUserRecord | null) {
   const headers = { "Cache-Control": "private, no-store" };
   const error = (status: number, reason: string) => Response.json({ ok: false, error: reason }, { status, headers });
@@ -590,7 +634,8 @@ async function adminRoadbooks(request: Request, url: URL, env: Env, currentUser:
   if (currentUser.username !== ADMIN_USERNAME) return error(403, "forbidden");
   const savingMap = url.pathname === "/api/admin/roadbooks/map";
   const routing = url.pathname === "/api/admin/roadbooks/route";
-  const method = savingMap || routing ? "POST" : "GET";
+  const copying = url.pathname === "/api/admin/roadbooks/copy";
+  const method = savingMap || routing || copying ? "POST" : "GET";
   if (request.method !== method) return Response.json({ ok: false, error: "method_not_allowed" }, { status: 405, headers: { ...headers, Allow: method } });
   const kv = env.ROADBOOK_KV;
   if (!kv) return error(503, "storage_unconfigured");
@@ -598,14 +643,22 @@ async function adminRoadbooks(request: Request, url: URL, env: Env, currentUser:
   try {
     const ownerId = url.searchParams.get("ownerId");
     const roadbookId = url.searchParams.get("roadbookId");
-    if (savingMap || routing || ownerId !== null || roadbookId !== null) {
+    if (savingMap || routing || copying || ownerId !== null || roadbookId !== null) {
       if (!ownerId || !/^[A-Za-z0-9_-]{3,100}$/.test(ownerId) || !roadbookId) return error(400, "invalid_roadbook");
       const owner = await getUserById(env, ownerId);
       if (!owner || owner.id !== ownerId) return error(404, "roadbook_not_found");
-      const books = await readRoadbookLibrary(kv, owner);
+      const books = await readRoadbookLibrary(kv, owner, roadbookId);
       const matches = books?.filter((book) => book?.id === roadbookId);
       const roadbook = matches?.[0];
       if (!roadbook) return error(404, "roadbook_not_found");
+      if (copying) {
+        if (matches?.length !== 1 || !Array.isArray(roadbook.days)) return error(409, "roadbook_changed");
+        const body = await request.json().catch(() => null) as { requestId?: unknown } | null;
+        return await copyAdminRoadbook(kv, owner.id, roadbook, currentUser.id, body?.requestId, async id => {
+          const library = owner.id === currentUser.id ? books : await storedRoadbookLibrary(kv, currentUser);
+          return library?.find(book => book?.id === id);
+        });
+      }
       if (routing) {
         if (matches?.length !== 1 || !Array.isArray(roadbook.days)) return error(409, "roadbook_changed");
         return await repairOwnerLeg(request, env, owner, roadbook);
@@ -618,7 +671,7 @@ async function adminRoadbooks(request: Request, url: URL, env: Env, currentUser:
         if (!isSavedRoadbookMap(map) || !mapTargetsBook(map, roadbook)) return error(400, "invalid_map");
         saved = await savePrivateRoadbookMap(kv, owner.id, roadbook, map);
       }
-      const map = await readArchivedRoadbookMap(kv, owner.id, roadbook, saved);
+      const map = await readArchivedRoadbookMap(kv, owner.id, roadbook, { current: saved });
       return Response.json({ ok: true, owner: { id: owner.id, username: owner.username }, roadbook, ...map }, { headers });
     }
 
@@ -767,7 +820,8 @@ const worker = {
     const accountMode = await accountAuthEnabled(env);
     let currentUser = accountMode ? await getSessionUser(request, env) : null;
 
-    if (url.pathname === "/api/admin/roadbooks" || url.pathname === "/api/admin/roadbooks/map" || url.pathname === "/api/admin/roadbooks/route") return adminRoadbooks(request, url, env, currentUser);
+    if (url.pathname === "/api/roadbooks/map") return ownerRoadbookMap(request, url, env, currentUser);
+    if (["/api/admin/roadbooks", "/api/admin/roadbooks/map", "/api/admin/roadbooks/route", "/api/admin/roadbooks/copy"].includes(url.pathname)) return adminRoadbooks(request, url, env, currentUser);
 
     // A public token lets visitors read; restoring an expired token requires
     // a management session, or the legacy installation's site password.
@@ -946,15 +1000,23 @@ const worker = {
           if (matches.length !== 1) return Response.json({ ok: false, error: "invalid_map_roadbook" }, { status: 400 });
           await savePrivateRoadbookMap(env.ROADBOOK_KV, currentUser.id, matches[0], map);
         }
-        const previous = currentUser ? await readRoadbookLibrary(env.ROADBOOK_KV, currentUser) : null;
-        await env.ROADBOOK_KV.put(currentUser ? userRoadbookStorageKey(currentUser.id) : ROADBOOK_STORAGE_KEY, JSON.stringify(roadbooks));
+        const previous = currentUser ? await storedRoadbookLibrary(env.ROADBOOK_KV, currentUser) : null;
         const incoming = new Set(roadbooks.map(book => book?.id));
-        if (currentUser && previous) {
-          for (const book of previous) {
-            if (typeof book?.id === "string" && !incoming.has(book.id)) {
-              await deletePrivateRoadbookMap(env.ROADBOOK_KV, currentUser.id, book.id);
-            }
-          }
+        const candidate = currentUser?.username === ADMIN_USERNAME ? url.searchParams.get("deletedCopy") : null;
+        const deletedCopy = isAdminCopyId(candidate) && !incoming.has(candidate) ? candidate : null;
+        // An older tab's whole-library snapshot may predate the copy even
+        // after another device has folded it into the admin library.
+        const unseen = currentUser?.username === ADMIN_USERNAME
+          ? (previous ?? []).filter(book => isAdminCopyId(book?.id) && !incoming.has(book.id) && book.id !== deletedCopy) : [];
+        const next = unseen.length ? [...unseen, ...roadbooks] : roadbooks;
+        if (currentUser?.username === ADMIN_USERNAME) await saveAdminCopyEdits(env.ROADBOOK_KV, currentUser.id, roadbooks, previous);
+        await env.ROADBOOK_KV.put(currentUser ? userRoadbookStorageKey(currentUser.id) : ROADBOOK_STORAGE_KEY, JSON.stringify(next));
+        if (currentUser) {
+          const savedIds = new Set(next.map(book => book?.id));
+          const deleted = new Set<string>((previous ?? []).map(book => book?.id).filter(id => typeof id === "string" && !savedIds.has(id)));
+          if (deletedCopy) deleted.add(deletedCopy);
+          for (const id of deleted) await deletePrivateRoadbookMap(env.ROADBOOK_KV, currentUser.id, id);
+          if (deletedCopy) await deleteAdminCopy(env.ROADBOOK_KV, currentUser.id, deletedCopy);
         }
         return Response.json({ ok: true }, { headers: { "Cache-Control": "no-store" } });
       } catch {
@@ -983,7 +1045,7 @@ const worker = {
         amap: {
           jsKey: amap.jsKey,
           securityCode: amap.securityCode,
-          webKey: body.clearWebKey === true ? "" : amap.webKey || storedUser.amap.webKey,
+          webKey: body.clearWebKey === true ? "" : amap.webKey || storedUser.amap?.webKey || "",
         },
       };
       await putUser(env, nextUser);
@@ -993,7 +1055,11 @@ const worker = {
     }
 
     if (url.pathname === "/api/amap/route" && request.method === "GET") {
-      return drivingRoute(url.searchParams, env, currentUser, getAmapCredentials(env, currentUser).webKey);
+      const key = getAmapCredentials(env, currentUser).webKey;
+      if (currentUser && !key) {
+        return Response.json({ status: "0", error: "owner_key_missing", info: "owner_map_key_missing" }, { status: 422, headers: { "Cache-Control": "private, no-store" } });
+      }
+      return drivingRoute(url.searchParams, env, currentUser, key);
     }
 
     if (url.pathname === "/api/amap/search" && request.method === "GET") {
