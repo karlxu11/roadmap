@@ -966,6 +966,7 @@ export default function Home() {
   const [activeRoadbookId, setActiveRoadbookId] = useState(() => defaultRoadbook().id);
   const [authUser, setAuthUser] = useState<AppUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [authFailed, setAuthFailed] = useState(false);
   const activeRoadbook = roadbooks.find((roadbook) => roadbook.id === activeRoadbookId) ?? roadbooks[0];
   const starterTrip = activeRoadbook;
   const days = activeRoadbook.days;
@@ -1274,14 +1275,21 @@ export default function Home() {
     }
     let cancelled = false;
     fetch("/api/auth/me", { headers: { Accept: "application/json" }, cache: "no-store" })
-      .then(async (response) => response.ok ? await response.json() as { user?: AppUser } : null)
-      .then((payload) => {
+      .then(async (response) => {
+        // The legacy, single-library Worker has no account endpoint.
+        if (response.status === 404) return null;
+        if (!response.ok) throw new Error("account_unavailable");
+        const payload = await response.json() as { user?: AppUser };
+        if (!payload.user?.id || !payload.user.username) throw new Error("invalid_account");
+        return payload.user;
+      })
+      .then((user) => {
         if (cancelled) return;
-        if (payload?.user?.id && payload.user.username) setAuthUser(payload.user);
+        setAuthUser(user);
         setAuthReady(true);
       })
       .catch(() => {
-        if (!cancelled) setAuthReady(true);
+        if (!cancelled) setAuthFailed(true);
       });
     return () => { cancelled = true; };
   }, []);
@@ -2727,6 +2735,10 @@ export default function Home() {
           : "云端当前不可用";
   const routeConnectionLabel = readOnly ? (mapReady ? "高德地图已接入" : "正在加载高德地图") : mapReady ? "高德路线已接入" : "示例路线预览";
 
+  if (authFailed) {
+    return <main className="share-error-page"><div className="share-error-card"><RoadbookMark /><h1>未能确认当前账号</h1><p>请检查网络后重试。如果登录已过期，刷新后可以重新登录。</p><button className="primary-button" type="button" onClick={() => window.location.reload()}>重新加载</button></div></main>;
+  }
+
   if (shareLoadError) {
     return <main className="share-error-page"><div className="share-error-card"><RoadbookMark /><div className="eyebrow">SHARE LINK UNAVAILABLE</div><h1>分享链接无效</h1><p>链接可能被截短、已过期，或已经被创建者撤销。请向分享者重新获取完整链接。</p><Link className="primary-button" href="/">返回首页 <span>→</span></Link></div></main>;
   }
@@ -2742,7 +2754,7 @@ export default function Home() {
           </div>
         </div>
         <div className="top-actions">
-          {readOnly ? <><div className="share-mode-label"><span>分享路书</span><small>路径 · 费用 · 时间已记录</small></div><span className="route-connection-status"><span className={`route-status-dot ${mapReady ? "connected" : ""}`} />{routeConnectionLabel}</span></> : <><button className="library-button" type="button" onClick={() => setShowLibrary(true)}>☷ 我的路书 <span>{roadbooks.length}</span></button><button className="share-manager-button" type="button" onClick={openShareManager}>↗ 分享管理</button>{authUser?.username === "admin" && <button className="admin-users-button" type="button" onClick={openAdminUsers}>用户管理</button>}<div className="top-system-status"><button className="sync-status" type="button" onClick={saveTrip}><span className="status-dot" />{storageStatusLabel}</button><span className="route-connection-status"><span className={`route-status-dot ${mapReady ? "connected" : ""}`} />{routeConnectionLabel}</span></div><button className="map-settings-button" type="button" onClick={() => setShowSettings(true)}>配置地图</button><button className="new-roadbook-button" type="button" onClick={() => setShowLibrary(true)}>＋ 新路书</button><button className="avatar" type="button" onClick={logoutAccount} aria-label={authUser ? `退出 ${authUser.username}` : "用户菜单"} title={authUser ? `当前账号：${authUser.username}，点击退出` : undefined}>{authUser?.username.slice(0, 1).toUpperCase() ?? "Y"}</button></>}
+          {readOnly ? <><div className="share-mode-label"><span>分享路书</span><small>路径 · 费用 · 时间已记录</small></div><span className="route-connection-status"><span className={`route-status-dot ${mapReady ? "connected" : ""}`} />{routeConnectionLabel}</span></> : <><button className="library-button" type="button" onClick={() => setShowLibrary(true)}>☷ 我的路书 <span>{roadbooks.length}</span></button><button className="share-manager-button" type="button" disabled={!authReady || storageStatus === "loading"} onClick={openShareManager}>↗ 分享管理</button>{authUser?.username === "admin" && <button className="admin-users-button" type="button" onClick={openAdminUsers}>用户管理</button>}<div className="top-system-status"><button className="sync-status" type="button" onClick={saveTrip}><span className="status-dot" />{storageStatusLabel}</button><span className="route-connection-status"><span className={`route-status-dot ${mapReady ? "connected" : ""}`} />{routeConnectionLabel}</span></div><button className="map-settings-button" type="button" onClick={() => setShowSettings(true)}>配置地图</button><button className="new-roadbook-button" type="button" onClick={() => setShowLibrary(true)}>＋ 新路书</button><button className="avatar" type="button" onClick={logoutAccount} aria-label={authUser ? `退出 ${authUser.username}` : "用户菜单"} title={authUser ? `当前账号：${authUser.username}，点击退出` : undefined}>{authUser?.username.slice(0, 1).toUpperCase() ?? "Y"}</button></>}
         </div>
       </header>
       {showBaselineMigration && !readOnly && (

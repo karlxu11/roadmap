@@ -383,7 +383,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   background: #f8fafc;
   color: #596579;
 }
-.share-manager-button:hover, .map-settings-button:hover { border-color: #cbd3df; background: #eef2f7; color: var(--deep); }
+.share-manager-button:hover:not(:disabled), .map-settings-button:hover { border-color: #cbd3df; background: #eef2f7; color: var(--deep); }
+.share-manager-button:disabled { opacity: .55; cursor: wait; }
 .sync-status { padding: 0 7px; color: #758094; }
 .new-roadbook-button {
   padding: 0 13px;

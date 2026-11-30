@@ -15,6 +15,9 @@ const isCodexSeatbeltSandbox = process.env.CODEX_SANDBOX === "seatbelt";
 const localBindingConfig = {
   name: "roam-note-roadbook",
   main: "./worker/index.ts",
+  // Existing share URLs use the production workers.dev hostname.
+  workers_dev: true,
+  preview_urls: false,
   // Keep variables and secrets configured in the Cloudflare dashboard when
   // the generated Wrangler config is deployed.
   keep_vars: true,

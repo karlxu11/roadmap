@@ -1,7 +1,13 @@
 import { createAliasNamespace } from "./helpers/share-aliases.mjs";
 import assert from "node:assert/strict";
-import { readdir } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import test from "node:test";
+
+test("the generated deployment config keeps the production share hostname enabled", async () => {
+  const config = JSON.parse(await readFile(new URL("../dist/server/wrangler.json", import.meta.url), "utf8"));
+  assert.equal(config.workers_dev, true);
+  assert.equal(config.preview_urls, false);
+});
 
 async function render() {
   const workerUrl = new URL("../dist/server/index.js", import.meta.url);
@@ -38,7 +44,7 @@ test("server-renders the roadbook workspace", async () => {
   assert.doesNotMatch(html, /当日路段/);
   assert.match(html, /待计算/);
   assert.match(html, /我的路书/);
-  assert.match(html, /分享管理/);
+  assert.match(html, /<button\b(?=[^>]*class="share-manager-button")(?=[^>]*\bdisabled\b)[^>]*>[^<]*分享管理<\/button>/);
   assert.match(html, /新路书/);
   assert.match(html, /导出 PDF/);
   assert.doesNotMatch(html, /class="print-only roadbook-print"/);
