@@ -1,11 +1,24 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { legCacheKey, mergeCachedLeg, planShareRoutes, recordedDayPaths, routeCacheKey, totalRecordedMetric } from "../app/prepare-share-routes.ts";
+import { cachedRoadbookMap, legCacheKey, mergeCachedLeg, planShareRoutes, recordedDayPaths, routeCacheKey, totalRecordedMetric } from "../app/prepare-share-routes.ts";
 import { fillMissingShareRoutes, shareRouteCoverage } from "../app/share-routes.ts";
 
 const a = { id: "a", lng: 114, lat: 22 };
 const b = { id: "b", lng: 115, lat: 23 };
 const c = { id: "c", lng: 116, lat: 24 };
+
+test("an owner save includes only locally recorded data for the selected itinerary", () => {
+  const book = { id: "private-trip", days: [{ stops: [a, b, c] }] };
+  const path = [[a.lng, a.lat], [114.6, 22.7], [b.lng, b.lat]];
+  const ab = { distance: 1500, duration: 120, tolls: 0, path };
+  const cache = { legs: { [legCacheKey(a, b)]: ab, [legCacheKey(c, b)]: ab }, paths: {} };
+  assert.deepEqual(cachedRoadbookMap(book, cache), {
+    roadbookId: book.id, legs: { a: { distance: 1500, duration: 120, tolls: 0 } },
+    paths: { [routeCacheKey([a, b])]: path },
+  });
+  assert.equal(cachedRoadbookMap(book, { legs: {}, paths: { [routeCacheKey([a, b])]: path.toReversed() } }), undefined);
+});
+
 const days = [{ stops: [a, b, c] }];
 const dayKey = routeCacheKey(days[0].stops);
 const path = [[114, 22], [114.05, 22.01], [115, 23], [115.5, 23.6], [116, 24]];

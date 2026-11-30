@@ -713,6 +713,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .admin-users-button:hover { border-color: #b9c4f2; background: #edf0ff; color: #2948bd; }
 .admin-users-modal { width: min(820px, 100%); }
 .admin-library-trigger { white-space: nowrap; }
+.admin-map-repair { display: grid; justify-items: start; gap: 6px; margin: 0 5px 14px; }
+.admin-map-repair small { color: #52627a; font-size: 12px; line-height: 1.5; }
 .admin-library-modal {
   width: min(660px, calc(100% - 32px));
   max-height: 85dvh;

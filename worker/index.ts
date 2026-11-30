@@ -3,6 +3,8 @@ import { handleImageOptimization, DEFAULT_DEVICE_SIZES, DEFAULT_IMAGE_SIZES } fr
 import handler from "vinext/server/app-router-entry";
 import { daxinganlingDays, initialDays as importedInitialDays, tibetDays } from "../app/roadbook-data";
 import { readMapResult, storeMapResult } from "./map-cache";
+import { isNavigableShareStop } from "../app/share-routes";
+import { deletePrivateRoadbookMap, isSavedRoadbookMap, mapTargetsBook, matchesMapBook, ownerMapPrefix, savePrivateRoadbookMap } from "./private-roadbook-map";
 import { manageShares, readArchivedRoadbookMap, readPublicShare, revokeUserShares, sharePageAvailable } from "./shares";
 import { inputTipsToPois, rankAmapPois } from "./amap-search";
 import { extractHighwayPath, rankRouteServiceAreas, sampleRouteSearchPoints } from "./service-areas";
@@ -504,26 +506,119 @@ async function readRoadbookLibrary(kv: KVNamespace, owner?: Pick<UserRecord, "id
   return Array.isArray(books) ? books : null;
 }
 
+async function drivingRoute(params: URLSearchParams, env: Env, currentUser: SessionUserRecord | null, webServiceKey: string, privateRepair = false) {
+  const origin = normalizeCoordinate(params.get("origin"));
+  const destination = normalizeCoordinate(params.get("destination"));
+  const policy = params.get("policy") ?? "0";
+  const includePath = params.get("includePath") !== "0";
+  const ferry = params.get("ferry") ?? "0";
+  const rawWaypoints = params.get("waypoints") ?? "";
+  const waypoints = rawWaypoints ? rawWaypoints.split(";").map(normalizeCoordinate) : [];
+  if (!webServiceKey) return Response.json({ status: "0", info: "web service key is not configured" }, { status: 503 });
+  if (!origin || !destination || !/^\d+$/.test(policy) || Number(policy) > 45 || !["0", "1"].includes(ferry) || waypoints.some((point) => !point) || waypoints.length > 16) {
+    return Response.json({ status: "0", info: "invalid route parameters" }, { status: 400 });
+  }
+
+  const responseHeaders = privateRepair ? { "Cache-Control": "private, no-store" } : mapResponseHeaders(AMAP_ROUTE_CACHE_TTL);
+  const validWaypoints = waypoints.filter((point): point is string => Boolean(point));
+  const cacheKey = `${AMAP_ROUTE_CACHE_PREFIX}${amapCacheScope(currentUser)}${origin}|${destination}|policy=${policy}|ferry=${ferry}|waypoints=${validWaypoints.join(";")}`;
+  const cached = readMapResult<NormalizedRoute>(env.ROADBOOK_KV ?? env.ASSETS, cacheKey);
+  if (cached) return Response.json(routePayload(cached, includePath), { headers: { ...responseHeaders, "X-Route-Cache": "HIT" } });
+
+  const routeUrl = new URL("https://restapi.amap.com/v5/direction/driving");
+  routeUrl.searchParams.set("key", webServiceKey);
+  routeUrl.searchParams.set("origin", origin);
+  routeUrl.searchParams.set("destination", destination);
+  routeUrl.searchParams.set("strategy", policy);
+  routeUrl.searchParams.set("ferry", ferry);
+  routeUrl.searchParams.set("show_fields", "cost,navi,polyline");
+  routeUrl.searchParams.set("output", "json");
+  if (validWaypoints.length) routeUrl.searchParams.set("waypoints", validWaypoints.join(";"));
+
+  const upstream = await fetch(routeUrl);
+  let upstreamPayload: unknown;
+  try {
+    upstreamPayload = await upstream.json();
+  } catch {
+    return Response.json({ status: "0", info: "invalid amap response" }, { status: 502 });
+  }
+  const normalized = normalizeAmapRoute(upstreamPayload);
+  if (!upstream.ok || !normalized) {
+    const payload = upstreamPayload && typeof upstreamPayload === "object" ? upstreamPayload as { info?: unknown; infocode?: unknown } : {};
+    const info = typeof payload.info === "string" && (!privateRepair || /^[A-Z_0-9]{1,80}$/.test(payload.info)) ? payload.info : "amap route failed";
+    const infocode = typeof payload.infocode === "string" && (!privateRepair || /^\d{5}$/.test(payload.infocode)) ? payload.infocode : undefined;
+    const rateLimited = infocode && /^(10003|10004|10010|10014|10019|10020|10021|10022|10023|10029|10044)$/.test(infocode);
+    return Response.json({ status: "0", info, ...(infocode ? { infocode } : {}) }, { status: rateLimited && privateRepair ? 429 : 502, headers: { "Cache-Control": "no-store" } });
+  }
+  const response = Response.json(routePayload(normalized, includePath), {
+    headers: {
+      ...responseHeaders,
+      "X-Route-Cache": "MISS",
+    },
+  });
+  storeMapResult(env.ROADBOOK_KV ?? env.ASSETS, cacheKey, normalized, AMAP_ROUTE_CACHE_TTL);
+  return response;
+}
+
+async function repairOwnerLeg(request: Request, env: Env, owner: UserRecord, book: RoadbookRecord) {
+  const fail = (status: number, error: string, info = error) =>
+    Response.json({ status: "0", error, info }, { status, headers: { "Cache-Control": "private, no-store" } });
+  const key = owner.amap?.webKey?.trim();
+  if (!key) return fail(422, "owner_key_missing", "owner_map_key_missing");
+  const data = await request.json<{ origin?: unknown; destination?: unknown; includePath?: unknown }>().catch(() => null);
+  if (!data || typeof data.origin !== "string" || typeof data.destination !== "string") return fail(400, "invalid_coordinates");
+  const origin = normalizeCoordinate(data.origin), destination = normalizeCoordinate(data.destination);
+  if (!origin || !destination) return fail(400, "invalid_coordinates");
+  const coord = (stop: { lng: number; lat: number }) => `${stop.lng.toFixed(6)},${stop.lat.toFixed(6)}`;
+  const allowed = book.days.some(day => {
+    const stops = (day as { stops?: unknown[] } | null)?.stops;
+    return Array.isArray(stops) && stops.some((to, i) => {
+      const from = stops[i - 1];
+      return isNavigableShareStop(from) && isNavigableShareStop(to) && coord(from) === origin && coord(to) === destination;
+    });
+  });
+  if (!allowed) return fail(409, "route_changed");
+  // Only the owner's stored Web Service key is eligible for a private repair.
+  const params = new URLSearchParams({ origin, destination, includePath: data.includePath === false ? "0" : "1" });
+  return drivingRoute(params, env, owner, key, true);
+}
+
 async function adminRoadbooks(request: Request, url: URL, env: Env, currentUser: SessionUserRecord | null) {
   const headers = { "Cache-Control": "private, no-store" };
   const error = (status: number, reason: string) => Response.json({ ok: false, error: reason }, { status, headers });
   if (!currentUser) return error(401, "unauthorized");
   if (currentUser.username !== ADMIN_USERNAME) return error(403, "forbidden");
-  if (request.method !== "GET") return Response.json({ ok: false, error: "method_not_allowed" }, { status: 405, headers: { ...headers, Allow: "GET" } });
+  const savingMap = url.pathname === "/api/admin/roadbooks/map";
+  const routing = url.pathname === "/api/admin/roadbooks/route";
+  const method = savingMap || routing ? "POST" : "GET";
+  if (request.method !== method) return Response.json({ ok: false, error: "method_not_allowed" }, { status: 405, headers: { ...headers, Allow: method } });
   const kv = env.ROADBOOK_KV;
   if (!kv) return error(503, "storage_unconfigured");
 
   try {
     const ownerId = url.searchParams.get("ownerId");
     const roadbookId = url.searchParams.get("roadbookId");
-    if (ownerId !== null || roadbookId !== null) {
+    if (savingMap || routing || ownerId !== null || roadbookId !== null) {
       if (!ownerId || !/^[A-Za-z0-9_-]{3,100}$/.test(ownerId) || !roadbookId) return error(400, "invalid_roadbook");
       const owner = await getUserById(env, ownerId);
       if (!owner || owner.id !== ownerId) return error(404, "roadbook_not_found");
       const books = await readRoadbookLibrary(kv, owner);
-      const roadbook = books?.find((book) => book?.id === roadbookId);
+      const matches = books?.filter((book) => book?.id === roadbookId);
+      const roadbook = matches?.[0];
       if (!roadbook) return error(404, "roadbook_not_found");
-      const map = await readArchivedRoadbookMap(kv, owner.id, roadbook);
+      if (routing) {
+        if (matches?.length !== 1 || !Array.isArray(roadbook.days)) return error(409, "roadbook_changed");
+        return await repairOwnerLeg(request, env, owner, roadbook);
+      }
+      let saved;
+      if (savingMap) {
+        const draft = await request.json().catch(() => null) as { roadbook?: unknown; legs?: unknown; paths?: unknown } | null;
+        if (matches?.length !== 1 || !matchesMapBook(draft?.roadbook, roadbook)) return error(409, "roadbook_changed");
+        const map = { roadbookId, legs: draft?.legs, paths: draft?.paths };
+        if (!isSavedRoadbookMap(map) || !mapTargetsBook(map, roadbook)) return error(400, "invalid_map");
+        saved = await savePrivateRoadbookMap(kv, owner.id, roadbook, map);
+      }
+      const map = await readArchivedRoadbookMap(kv, owner.id, roadbook, saved);
       return Response.json({ ok: true, owner: { id: owner.id, username: owner.username }, roadbook, ...map }, { headers });
     }
 
@@ -605,6 +700,8 @@ async function deleteUserSessions(env: Env, userId: string) {
 async function deleteUserData(env: Env, user: UserRecord) {
   if (!env.ROADBOOK_KV) return;
 
+  // Keep the account available for a deletion retry if private-map cleanup fails.
+  await deleteKvKeys(env, await listKvKeys(env, ownerMapPrefix(user.id)));
   await Promise.all([
     env.ROADBOOK_KV.delete(userByUsernameKey(user.username)),
     env.ROADBOOK_KV.delete(userByIdKey(user.id)),
@@ -670,7 +767,7 @@ const worker = {
     const accountMode = await accountAuthEnabled(env);
     let currentUser = accountMode ? await getSessionUser(request, env) : null;
 
-    if (url.pathname === "/api/admin/roadbooks") return adminRoadbooks(request, url, env, currentUser);
+    if (url.pathname === "/api/admin/roadbooks" || url.pathname === "/api/admin/roadbooks/map" || url.pathname === "/api/admin/roadbooks/route") return adminRoadbooks(request, url, env, currentUser);
 
     // A public token lets visitors read; restoring an expired token requires
     // a management session, or the legacy installation's site password.
@@ -831,16 +928,38 @@ const worker = {
 
     if (url.pathname === "/api/roadbooks" && request.method === "PUT") {
       if (!env.ROADBOOK_KV) return Response.json({ ok: false, error: "storage_unconfigured" }, { status: 503 });
-      let roadbooks: unknown;
+      let payload: unknown;
       try {
-        roadbooks = await request.json();
+        payload = await request.json();
       } catch {
         return Response.json({ ok: false, error: "invalid_json" }, { status: 400 });
       }
-      if (!Array.isArray(roadbooks) || roadbooks.length === 0) return Response.json({ ok: false, error: "invalid_roadbooks" }, { status: 400 });
-      if (accountMode && !currentUser) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
-      await env.ROADBOOK_KV.put(accountMode ? userRoadbookStorageKey(currentUser!.id) : ROADBOOK_STORAGE_KEY, JSON.stringify(roadbooks));
-      return Response.json({ ok: true }, { headers: { "Cache-Control": "no-store" } });
+      const envelope = payload && typeof payload === "object" && "roadbooks" in payload ? payload : null;
+      const roadbooks = envelope ? envelope.roadbooks : payload;
+      if (!Array.isArray(roadbooks) || !roadbooks.length) return Response.json({ ok: false, error: "invalid_roadbooks" }, { status: 400 });
+      if ((accountMode || envelope) && !currentUser) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
+      try {
+        if (envelope && currentUser) {
+          const map = "map" in envelope ? envelope.map : null;
+          if (!isSavedRoadbookMap(map)) return Response.json({ ok: false, error: "invalid_map" }, { status: 400 });
+          const matches = roadbooks.filter(book => book?.id === map.roadbookId && Array.isArray(book.days));
+          if (matches.length !== 1) return Response.json({ ok: false, error: "invalid_map_roadbook" }, { status: 400 });
+          await savePrivateRoadbookMap(env.ROADBOOK_KV, currentUser.id, matches[0], map);
+        }
+        const previous = currentUser ? await readRoadbookLibrary(env.ROADBOOK_KV, currentUser) : null;
+        await env.ROADBOOK_KV.put(currentUser ? userRoadbookStorageKey(currentUser.id) : ROADBOOK_STORAGE_KEY, JSON.stringify(roadbooks));
+        const incoming = new Set(roadbooks.map(book => book?.id));
+        if (currentUser && previous) {
+          for (const book of previous) {
+            if (typeof book?.id === "string" && !incoming.has(book.id)) {
+              await deletePrivateRoadbookMap(env.ROADBOOK_KV, currentUser.id, book.id);
+            }
+          }
+        }
+        return Response.json({ ok: true }, { headers: { "Cache-Control": "no-store" } });
+      } catch {
+        return Response.json({ ok: false, error: "storage_unavailable" }, { status: 503, headers: { "Cache-Control": "no-store" } });
+      }
     }
 
     if (url.pathname === "/api/amap-config" && request.method === "PUT") {
@@ -874,56 +993,7 @@ const worker = {
     }
 
     if (url.pathname === "/api/amap/route" && request.method === "GET") {
-      const webServiceKey = getAmapCredentials(env, currentUser).webKey;
-      const origin = normalizeCoordinate(url.searchParams.get("origin"));
-      const destination = normalizeCoordinate(url.searchParams.get("destination"));
-      const policy = url.searchParams.get("policy") ?? "0";
-      const includePath = url.searchParams.get("includePath") !== "0";
-      const ferry = url.searchParams.get("ferry") ?? "0";
-      const rawWaypoints = url.searchParams.get("waypoints") ?? "";
-      const waypoints = rawWaypoints ? rawWaypoints.split(";").map(normalizeCoordinate) : [];
-      if (!webServiceKey) return Response.json({ status: "0", info: "web service key is not configured" }, { status: 503 });
-      if (!origin || !destination || !/^\d+$/.test(policy) || Number(policy) > 45 || !["0", "1"].includes(ferry) || waypoints.some((point) => !point) || waypoints.length > 16) {
-        return Response.json({ status: "0", info: "invalid route parameters" }, { status: 400 });
-      }
-
-      const validWaypoints = waypoints.filter((point): point is string => Boolean(point));
-      const cacheKey = `${AMAP_ROUTE_CACHE_PREFIX}${amapCacheScope(currentUser)}${origin}|${destination}|policy=${policy}|ferry=${ferry}|waypoints=${validWaypoints.join(";")}`;
-      const cached = readMapResult<NormalizedRoute>(env.ROADBOOK_KV ?? env.ASSETS, cacheKey);
-      if (cached) return Response.json(routePayload(cached, includePath), { headers: { ...mapResponseHeaders(AMAP_ROUTE_CACHE_TTL), "X-Route-Cache": "HIT" } });
-
-      const routeUrl = new URL("https://restapi.amap.com/v5/direction/driving");
-      routeUrl.searchParams.set("key", webServiceKey);
-      routeUrl.searchParams.set("origin", origin);
-      routeUrl.searchParams.set("destination", destination);
-      routeUrl.searchParams.set("strategy", policy);
-      routeUrl.searchParams.set("ferry", ferry);
-      routeUrl.searchParams.set("show_fields", "cost,navi,polyline");
-      routeUrl.searchParams.set("output", "json");
-      if (validWaypoints.length) routeUrl.searchParams.set("waypoints", validWaypoints.join(";"));
-
-      const upstream = await fetch(routeUrl);
-      let upstreamPayload: unknown;
-      try {
-        upstreamPayload = await upstream.json();
-      } catch {
-        return Response.json({ status: "0", info: "invalid amap response" }, { status: 502 });
-      }
-      const normalized = normalizeAmapRoute(upstreamPayload);
-      if (!upstream.ok || !normalized) {
-        const payload = upstreamPayload && typeof upstreamPayload === "object" ? upstreamPayload as { info?: unknown; infocode?: unknown } : {};
-        const info = typeof payload.info === "string" ? payload.info : "amap route failed";
-        const infocode = typeof payload.infocode === "string" ? payload.infocode : undefined;
-        return Response.json({ status: "0", info, ...(infocode ? { infocode } : {}) }, { status: 502, headers: { "Cache-Control": "no-store" } });
-      }
-      const response = Response.json(routePayload(normalized, includePath), {
-        headers: {
-          ...mapResponseHeaders(AMAP_ROUTE_CACHE_TTL),
-          "X-Route-Cache": "MISS",
-        },
-      });
-      storeMapResult(env.ROADBOOK_KV ?? env.ASSETS, cacheKey, normalized, AMAP_ROUTE_CACHE_TTL);
-      return response;
+      return drivingRoute(url.searchParams, env, currentUser, getAmapCredentials(env, currentUser).webKey);
     }
 
     if (url.pathname === "/api/amap/search" && request.method === "GET") {

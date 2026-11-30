@@ -14,6 +14,16 @@ export function mergeCachedLeg(previous: CachedLeg | undefined, next: CachedLeg)
 
 type SnapshotRoutes = { legs: Record<string, MapMetric>; paths?: Record<string, RoutePathPoint[]> };
 
+// Saving a private roadbook captures only results that its owner already has.
+export function cachedRoadbookMap(
+  roadbook: { id: string; days: { stops: RouteStop[] }[] },
+  cache: { legs: Record<string, CachedRoute>; paths: Record<string, RoutePathPoint[]> },
+) {
+  const { legs, paths } = planShareRoutes(roadbook.days, { legs: {} }, key => cache.legs[key], cache.paths);
+  if (!Object.keys(legs).length && !Object.keys(paths).length) return undefined;
+  return { roadbookId: roadbook.id, legs, paths };
+}
+
 export function routeCacheKey(stops: RouteStop[]) {
   return stops.map((stop) => `${stop.lng.toFixed(6)},${stop.lat.toFixed(6)}`).join("|");
 }
@@ -58,7 +68,7 @@ function usable(value: number | undefined | null): value is number {
 // is keyed by coordinates, so an edited destination cannot reuse its old leg.
 export function planShareRoutes<T extends RouteStop>(
   days: { stops: T[] }[], recorded: SnapshotRoutes, readLeg: (key: string) => CachedRoute | undefined,
-  cachedPaths: Record<string, RoutePathPoint[]>,
+  cachedPaths: Record<string, RoutePathPoint[]>, joinPaths = combineRoutePaths,
 ) {
   const snapshot = { ...recorded, roadbook: { days } };
   const reusable = Object.keys(recorded.legs).length ? fillMissingShareRoutes(snapshot, snapshot) : recorded;
@@ -81,7 +91,7 @@ export function planShareRoutes<T extends RouteStop>(
     }).filter((segment) => segment !== undefined);
     if (navigableDay && !hasDetailedSharePath(dayPath, stops)) {
       const cached = cachedPaths[dayKey];
-      dayPath = hasDetailedSharePath(cached, stops) ? cached : sampleRoutePath(combineRoutePaths(segments.map(({ path }) => path)));
+      dayPath = hasDetailedSharePath(cached, stops) ? cached : sampleRoutePath(joinPaths(segments.map(({ path }) => path)));
     }
     const hasDayPath = navigableDay && hasDetailedSharePath(dayPath, stops);
     if (hasDayPath) paths[dayKey] = dayPath;

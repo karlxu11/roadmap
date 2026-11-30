@@ -343,3 +343,125 @@ test("registered users receive isolated roadbooks and AMap settings", async () =
   const closedRegistration = await request("/api/auth/register", { method: "POST" });
   assert.equal(closedRegistration.status, 403);
 });
+
+test("saves private maps without shares and preserves route contributions across devices", async t => {
+  const external = t.mock.method(globalThis, "fetch", async () => { throw new Error("private map storage should not request directions"); });
+  const worker = await loadWorker();
+  const kv = makeKv();
+  const env = { ROADBOOK_KV: kv, allowregister: "1", ROADBOOK_ADMIN_PASSWORD: crypto.randomUUID() };
+  const request = (url, init = {}) => worker.fetch(new Request("http://localhost" + url, init), env, context());
+  const login = await request("/api/auth/login", { method: "POST", body: JSON.stringify({ username: "admin", password: env.ROADBOOK_ADMIN_PASSWORD }) });
+  const admin = { headers: { cookie: cookieFrom(login) } };
+  const users = new Map();
+  for (const name of ["alice", "bob"]) {
+    const created = await request("/api/auth/register", { method: "POST", body: JSON.stringify({
+      username: name, password: "test-pass-123", passwordConfirm: "test-pass-123", jsKey: "test-js", webKey: "test-web", securityCode: "test-code",
+    }) });
+    assert.equal(created.status, 201);
+    users.set(name, { id: (await created.json()).user.id, cookie: cookieFrom(created) });
+  }
+  const stops = [{ id: "a", lng: 120, lat: 30 }, { id: "b", lng: 121, lat: 31 }, { id: "c", lng: 122, lat: 32 }];
+  const book = { id: "book", title: "私有路书", days: [{ stops }] };
+  const save = (name, body) => request("/api/roadbooks", { method: "PUT", headers: { cookie: users.get(name).cookie }, body: JSON.stringify(body) });
+  const detail = async name => (await request("/api/admin/roadbooks?" + new URLSearchParams({ ownerId: users.get(name).id, roadbookId: book.id }), admin)).json();
+  const prefix = name => "roadbook-private-map:" + users.get(name).id + ":";
+  const map = (legs, paths = {}) => ({ roadbooks: [book], map: { roadbookId: book.id, legs, paths } });
+  const metric = n => ({ distance: n, duration: n + 10, tolls: 0 });
+  const dayKey = stops.map(s => s.lng.toFixed(6) + "," + s.lat.toFixed(6)).join("|");
+  const line = [[120, 30], [120.4, 30.5], [121, 31], [122, 32]];
+  const originalList = kv.list;
+  let blankReads = 0;
+  kv.list = async options => {
+    if (options.prefix.startsWith(prefix("alice")) && blankReads++ < 2) {
+      return { keys: [], list_complete: true, cursor: "" };
+    }
+    return originalList(options);
+  };
+  const responses = await Promise.all([
+    save("alice", map({ a: metric(1) })), save("alice", map({ b: metric(2) }, { [dayKey]: line })),
+  ]);
+  assert.deepEqual(responses.map(r => r.status), [200, 200]);
+  kv.list = originalList;
+  assert.deepEqual((await detail("alice")).legs, { a: metric(1), b: metric(2) });
+  assert.deepEqual((await detail("alice")).paths, { [dayKey]: line });
+  assert.equal((await save("bob", [book])).status, 200);
+  assert.deepEqual((await detail("bob")).legs, {});
+  const repair = "/api/admin/roadbooks/map?" + new URLSearchParams({ ownerId: users.get("bob").id, roadbookId: book.id });
+  const post = (headers, routebook, legs, paths = {}) => request(repair, {
+    headers, method: "POST", body: JSON.stringify({ roadbook: routebook, legs, paths }),
+  });
+  assert.equal((await request(repair, admin)).status, 405);
+  assert.equal((await post({}, book, {})).status, 401);
+  assert.equal((await post({ cookie: users.get("alice").cookie }, book, {})).status, 403);
+  assert.equal((await post(admin.headers, { ...book, id: "wrong" }, {})).status, 409);
+  assert.equal((await post(admin.headers, { ...book, days: [{ stops: stops.slice().reverse() }] }, {})).status, 409);
+  assert.equal((await post(admin.headers, book, { other: metric(99) })).status, 400);
+  const repaired = await post(admin.headers, book, { a: metric(5) }, { [dayKey]: line });
+  assert.equal(repaired.status, 200);
+  assert.deepEqual((await repaired.json()).legs, { a: metric(5) });
+  assert.deepEqual((await detail("bob")).legs, { a: metric(5) });
+  assert.deepEqual((await detail("alice")).legs, { a: metric(1), b: metric(2) });
+  assert.equal((await save("alice", { roadbooks: [book], map: { roadbookId: "wrong", legs: {} } })).status, 400);
+  assert.equal((await save("alice", [book])).status, 200);
+  assert.deepEqual((await detail("alice")).paths, { [dayKey]: line });
+  const count = (await kv.list({ prefix: prefix("alice") })).keys.length;
+  assert.equal((await save("alice", map({ a: metric(1) }))).status, 200);
+  assert.equal((await kv.list({ prefix: prefix("alice") })).keys.length, count);
+  const changed = { ...book, days: [{ stops: [stops[0], stops[1], { ...stops[2], lat: 33 }] }] };
+  assert.equal((await save("alice", [changed])).status, 200);
+  assert.deepEqual((await detail("alice")).legs, { a: metric(1) });
+  assert.deepEqual((await detail("alice")).paths, {});
+  assert.deepEqual((await kv.list({ prefix: "roadbook-share:" })).keys, []);
+  assert.deepEqual(await kv.get("roadbooks:user:" + users.get("alice").id, "json"), [changed]);
+  assert.equal((await save("alice", [{ ...book, id: "new" }])).status, 200);
+  assert.deepEqual((await kv.list({ prefix: prefix("alice") })).keys, []);
+  assert.equal((await save("bob", map({ a: metric(3) }))).status, 200);
+  assert.equal((await request("/api/admin/users?userId=" + users.get("bob").id, { ...admin, method: "DELETE" })).status, 200);
+  assert.deepEqual((await kv.list({ prefix: prefix("bob") })).keys, []);
+  assert.equal(external.mock.callCount(), 0);
+});
+
+test("a confirmed private map repair routes only adjacent stops with the selected owner's key", async t => {
+  const kv = makeKv();
+  const env = { ROADBOOK_KV: kv, allowregister: "1", ROADBOOK_ADMIN_PASSWORD: crypto.randomUUID(), AMAP_WEB_SERVICE_KEY: "deployment-key" };
+  const worker = await loadWorker();
+  const request = (path, init = {}) => worker.fetch(new Request("http://localhost" + path, init), env, context());
+  const login = await request("/api/auth/login", { method: "POST", body: JSON.stringify({ username: "admin", password: env.ROADBOOK_ADMIN_PASSWORD }) });
+  assert.equal(login.status, 200);
+  const admin = cookieFrom(login);
+  const stops = [{ id: "a", lng: 110, lat: 30 }, { id: "b", lng: 111, lat: 31 }];
+  for (const [username, webKey] of [["one", "first-user-key"], ["two", "second-user-key"], ["empty", ""]]) {
+    const id = "u_" + username;
+    await kv.put("roadbook-user:id:" + id, { id, username, amap: { webKey } });
+    await kv.put("roadbooks:user:" + id, [{ id: "trip", days: [{ stops }] }]);
+  }
+  const seen = [];
+  t.mock.method(globalThis, "fetch", async input => {
+    const url = new URL(input);
+    assert.equal(url.origin, "https://restapi.amap.com");
+    seen.push(url.searchParams.get("key"));
+    return Response.json({ status: "1", route: { paths: [{ distance: "42", cost: { duration: "15", tolls: "0" }, steps: [] }] } });
+  });
+  const route = (owner, origin = "110,30", destination = "111,31", cookie = admin) =>
+    request("/api/admin/roadbooks/route?roadbookId=trip&ownerId=u_" + owner, {
+      method: "POST", headers: { cookie }, body: JSON.stringify({ origin, destination, includePath: true }),
+    });
+  assert.equal((await route("one", "110,30", "111,31", "")).status, 401);
+  const reader = { id: "u_one", username: "one", amap: {} };
+  const readerToken = "x".repeat(32);
+  await kv.put("roadbook-session:" + readerToken, { userId: reader.id, user: reader });
+  assert.equal((await route("two", "110,30", "111,31", "roadbook_session=" + readerToken)).status, 403);
+  assert.equal((await route("one", "111,31", "110,30")).status, 409);
+  assert.equal((await route("two", "110,30", "112,31")).status, 409);
+  const missing = await route("empty");
+  assert.equal(missing.status, 422);
+  assert.equal((await missing.json()).error, "owner_key_missing");
+  assert.deepEqual(seen, []);
+  for (const owner of ["one", "two", "one"]) {
+    const result = await route(owner);
+    assert.equal(result.status, 200);
+    assert.match(result.headers.get("cache-control"), /no-store/);
+    assert.deepEqual((await result.json()).route, { distance: 42, duration: 15, tolls: 0, path: [] });
+  }
+  assert.deepEqual(seen, ["first-user-key", "second-user-key"]);
+});

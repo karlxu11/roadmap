@@ -5,13 +5,14 @@ import { startTransition, useCallback, useDeferredValue, useEffect, useMemo, use
 import { flushSync } from "react-dom";
 import Link from "next/link";
 import { AdminRoadbookLibrary } from "./admin-roadbook-library";
+import { AdminMapRepairButton } from "./admin-map-repair-button";
 import { daxinganlingDays, initialDays as importedDays, tibetDays } from "./roadbook-data";
 import { resolveHydratedRoadbooks, resolveSuccessfulSaveDuringBaselineMigration, resolveUseCloudAfterBaselineMigration } from "./merge-roadbooks";
 import { failedRoute, nextRouteRetry, restoreRouteRetry, routeCanRun, type RouteRetry } from "./route-retry";
 import { combineRoutePaths, hasDrawableRoutePath, normalizeRoutePath, projectRoutePaths } from "./route-path";
 import { inlineShareUrl, publishShare } from "./share-url";
 import { fillMissingShareRoutes, hasDetailedSharePath, shareRouteCoverage } from "./share-routes";
-import { legCacheKey, mergeCachedLeg, planShareRoutes, recordedDayPaths, routeCacheKey, sampleRoutePath, totalRecordedMetric, type CachedLeg } from "./prepare-share-routes";
+import { cachedRoadbookMap, legCacheKey, mergeCachedLeg, planShareRoutes, recordedDayPaths, routeCacheKey, sampleRoutePath, totalRecordedMetric, type CachedLeg } from "./prepare-share-routes";
 import { mergeShareHistory, renewalDurations, shareAvailability, shareManagementRows, type CloudShareLink, type RenewalDuration, type ShareLink } from "./share-management";
 import { normalizedStayMinutes } from "./stay-time";
 import { collectPrintLegs, preparePrintMetrics, readPrintMetrics, type PrintMetric } from "./print-metrics";
@@ -83,7 +84,7 @@ type RouteServiceArea = { id?: string; name: string; address: string; type: stri
 type ServiceAreaLegState = { status: "loading" } | { status: "ready"; highway: boolean; items: RouteServiceArea[] } | { status: "error" };
 type ServiceAreaPayload = { status?: string; info?: string; highway?: boolean; serviceAreas?: RouteServiceArea[] };
 type AppUser = { id: string; username: string; displayName: string };
-type AdminReader = { status: "loading" } | { status: "error"; message: string } | { status: "ready"; username: string };
+type AdminReader = { status: "loading" } | { status: "error"; message: string } | { status: "ready"; id: string; username: string };
 type AdminUserSummary = {
   id: string;
   username: string;
@@ -531,7 +532,7 @@ function normalizeStoredRoadbooks(value: unknown): Roadbook[] {
   return value.map(normalizeStoredRoadbook).filter((roadbook): roadbook is Roadbook => Boolean(roadbook));
 }
 
-async function fetchAdminRoadbook(params: URLSearchParams, signal: AbortSignal): Promise<{ username: string; snapshot: ReadOnlyRoadbook } | { error: string }> {
+async function fetchAdminRoadbook(params: URLSearchParams, signal: AbortSignal): Promise<{ owner: { id: string; username: string }; snapshot: ReadOnlyRoadbook } | { error: string }> {
   const ownerId = params.get("ownerId");
   const roadbookId = params.get("adminRoadbook");
   if (!ownerId || !roadbookId) return { error: "路书地址不完整，请返回列表重新选择。" };
@@ -543,7 +544,7 @@ async function fetchAdminRoadbook(params: URLSearchParams, signal: AbortSignal):
   const data = await response.json() as { owner?: { id: string; username: string }; roadbook?: unknown } & Partial<Pick<SharedSnapshot, "legs" | "paths">>;
   const [roadbook] = normalizeRoadbookDates([data.roadbook]);
   if (data.owner?.id !== ownerId || !data.owner.username || roadbook?.id !== roadbookId) return { error: "路书数据不完整，请返回列表刷新。" };
-  return { username: data.owner.username, snapshot: { roadbook, legs: data.legs ?? {}, paths: data.paths } };
+  return { owner: data.owner, snapshot: { roadbook, legs: data.legs ?? {}, paths: data.paths } };
 }
 
 function searchCityHint(stop?: Stop) {
@@ -713,11 +714,11 @@ async function fetchRemoteRoadbooks(storageScope = "legacy") {
   return { roadbooks: seeded.roadbooks, added: seeded.added };
 }
 
-async function saveRemoteRoadbooks(roadbooks: Roadbook[]) {
+async function saveRemoteRoadbooks(roadbooks: Roadbook[], map?: ReturnType<typeof cachedRoadbookMap>) {
   const response = await fetch("/api/roadbooks", {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(roadbooks),
+    body: JSON.stringify(map ? { roadbooks, map } : roadbooks),
   });
   return response.ok;
 }
@@ -1305,7 +1306,7 @@ export default function Home() {
           setAdminReader({ status: "error", message: result.error });
           return;
         }
-        const { username, snapshot } = result;
+        const { owner, snapshot } = result;
         const { roadbook } = snapshot;
         setSharedSnapshot(snapshot);
         setRoadbooksState([roadbook]);
@@ -1313,7 +1314,7 @@ export default function Home() {
         setSelectedDayId(roadbook.days[0].id);
         setShareMapMode("day");
         setStorageStatus("remote");
-        setAdminReader({ status: "ready", username });
+        setAdminReader({ status: "ready", ...owner });
       }).catch(() => {
         if (!controller.signal.aborted) setAdminReader({ status: "error", message: "请检查网络后重试。" });
       });
@@ -2459,7 +2460,7 @@ export default function Home() {
     flash(replacingId ? `已把地点修改为「${result.name}」` : `已把「${result.name}」加入第 ${days.findIndex((day) => day.id === selectedDayId) + 1} 天`);
   }
 
-  async function commitRoadbooks(next: Roadbook[], successMessage: string, afterSave?: (saved: boolean) => Promise<string | null>) {
+  async function commitRoadbooks(next: Roadbook[], successMessage: string, savedRoadbook?: Roadbook) {
     const saveRevision = localDraftRevisionRef.current;
     cancelPendingLocalRoadbookSave();
     localDraftDirtyRef.current = true;
@@ -2467,7 +2468,8 @@ export default function Home() {
     saveRoadbooks(next, true, storageScope);
     setStorageStatus("saving");
     try {
-      const saved = await saveRemoteRoadbooks(next);
+      const map = authUser && savedRoadbook ? cachedRoadbookMap(savedRoadbook, routeCacheRef.current) : undefined;
+      const saved = await saveRemoteRoadbooks(next, map);
       if (saved && localDraftRevisionRef.current === saveRevision) {
         saveRoadbooks(next, false, storageScope);
         localDraftDirtyRef.current = false;
@@ -2481,9 +2483,9 @@ export default function Home() {
         setStorageStatus("unavailable");
       }
       let message = saved ? successMessage : "云端保存失败，暂时保存在当前设备";
-      if (afterSave) {
+      if (savedRoadbook) {
         try {
-          const extra = await afterSave(saved);
+          const extra = await syncCloudShareSnapshots(savedRoadbook, { cloud: saved });
           if (extra) message = `${message}，${extra}`;
         } catch {
           message = saved ? "路书已保存，但分享链接同步失败" : "云端保存失败，暂时保存在当前设备，分享链接同步失败";
@@ -2494,9 +2496,9 @@ export default function Home() {
     } catch {
       setStorageStatus("unavailable");
       let message = "云端保存失败，暂时保存在当前设备";
-      if (afterSave) {
+      if (savedRoadbook) {
         try {
-          const extra = await afterSave(false);
+          const extra = await syncCloudShareSnapshots(savedRoadbook, { cloud: false });
           if (extra) message = `${message}，${extra}`;
         } catch {
           message = `${message}，分享链接同步失败`;
@@ -2508,10 +2510,10 @@ export default function Home() {
   }
 
   function saveTrip() {
-    if (readOnly) return;
+    if (readOnly || !authReady || storageStatus === "loading" || storageScopeRef.current !== storageScope) return;
     const next = roadbooks.map((roadbook) => roadbook.id === activeRoadbookId ? { ...roadbook, updated: "刚刚保存" } : roadbook);
     const updatedRoadbook = next.find((roadbook) => roadbook.id === activeRoadbookId);
-    void commitRoadbooks(next, "路书已保存到云端", updatedRoadbook ? (saved) => syncCloudShareSnapshots(updatedRoadbook, { cloud: saved }) : undefined);
+    void commitRoadbooks(next, "路书已保存到云端", updatedRoadbook);
   }
 
   function openRoadbook(id: string) {
@@ -2927,6 +2929,11 @@ export default function Home() {
             <strong>{roadbookDistanceSummary.complete ? formatKilometers(roadbookDistanceSummary.distance) : readOnly ? "未完整记录" : amapLoaded ? isRoadbookOverview ? "计算中…" : "查看总览计算" : "待连接高德"}</strong>
             <span className="roadbook-distance-summary-arrow" aria-hidden="true">{isRoadbookOverview ? "已查看" : "查看 →"}</span>
           </button>
+          {adminReader?.status === "ready" && sharedSnapshot && (
+            <AdminMapRepairButton key={JSON.stringify([adminReader.id, sharedSnapshot.roadbook.id])}
+              owner={adminReader} snapshot={sharedSnapshot}
+              onSaved={({ legs, paths }) => setSharedSnapshot(current => current && { ...current, legs, paths })} />
+          )}
           <div className="day-list-header"><span>行程安排</span><span className="day-count">{days.length} DAYS</span></div>
           <div className="day-list">
             {days.map((day, index) => {

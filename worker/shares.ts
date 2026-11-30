@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { readPrivateRoadbookMap } from "./private-roadbook-map.ts";
 import { changeShareAccess, claimShareAlias, lookupShareAlias } from "./share-registry.ts";
 import { fillMissingShareRoutes, shareRouteCoverage } from "../app/share-routes.ts";
 
@@ -313,28 +314,39 @@ async function listLinks(kv: KVNamespace, ownerId: string | undefined, params: U
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
-export async function readArchivedRoadbookMap(kv: KVNamespace, ownerId: string, roadbook: Snapshot["roadbook"]) {
-  let map = { roadbook, legs: {}, paths: {} };
+export async function readArchivedRoadbookMap(kv: KVNamespace, ownerId: string, roadbook: Snapshot["roadbook"], current?: Pick<Snapshot, "legs" | "paths">) {
+  let map = { roadbook, legs: current?.legs ?? {}, paths: current?.paths ?? {} };
   const incomplete = () => {
     const { missingLegs, missingPaths, missingTolls } = shareRouteCoverage(map);
     return missingLegs || missingPaths || missingTolls;
   };
   if (roadbook.id && Array.isArray(roadbook.days) && incomplete()) {
     try {
+      if (!current) {
+        const saved = await readPrivateRoadbookMap(kv, ownerId, { id: roadbook.id, days: roadbook.days });
+        map = fillMissingShareRoutes(map, saved.map);
+      }
+    } catch { /* Existing shares can still supply the map if its private copy is unavailable. */ }
+    if (!incomplete()) return { legs: map.legs, paths: map.paths };
+    try {
       const { links, legacyTokens } = await shareDirectory(kv, ownerId, false);
       const candidates = [...links.values()]
-        .filter((link) => scope(link) === ownerId && link.roadbookId === roadbook.id)
+        .filter((link) => scope(link) === ownerId && link.roadbookId)
         .sort((a, b) => (b.renewal?.at ?? Date.parse(b.createdAt)) - (a.renewal?.at ?? Date.parse(a.createdAt)));
       // Snapshots can be large. Read the latest first and bound archive reads
       // when the current itinerary diverges from every saved version.
-      for (const link of candidates.slice(0, 4)) {
+      const direct = candidates.filter(link => link.roadbookId === roadbook.id).slice(0, 4);
+      // A copied itinerary has a new ID; only its matching directed routes
+      // can be donated by this owner's other recent snapshots.
+      const others = candidates.filter(link => link.roadbookId !== roadbook.id).slice(0, 3);
+      for (const link of [...direct, ...others]) {
         let donor = await kv.get<Snapshot>(keyFor(link), "json");
         // Pre-retention publications stored the entire snapshot in ACCESS.
         // Only an explicitly indexed token belonging to this owner may donate.
         if (donor === null && !link.renewal && legacyTokens.has(link.token)) {
           donor = await kv.get<Snapshot>(ACCESS + link.token, "json");
         }
-        if (!isSnapshot(donor) || donor.roadbook.id !== roadbook.id) continue;
+        if (!isSnapshot(donor) || donor.roadbook.id !== link.roadbookId) continue;
         map = fillMissingShareRoutes(map, donor);
         if (!incomplete()) break;
       }
