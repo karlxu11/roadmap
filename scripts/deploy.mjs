@@ -61,5 +61,16 @@ if (!hasRoadbookBinding) {
   process.exit(1);
 }
 
+const aliasBinding = config.durable_objects?.bindings?.some(
+  (binding) => binding.name === "SHARE_ALIASES" && binding.class_name === "ShareAlias" && !binding.script_name,
+);
+const aliasMigration = config.migrations?.some(
+  (migration) => migration.tag === "v1-share-alias" && migration.new_sqlite_classes?.includes("ShareAlias"),
+);
+if (!aliasBinding || !aliasMigration) {
+  console.error("部署已停止：生成的 Wrangler 配置缺少分享别名绑定 SHARE_ALIASES 或 SQLite 迁移。");
+  process.exit(1);
+}
+
 const deploy = await run("npx", ["wrangler", "deploy", "--config", "dist/server/wrangler.json", "--name", "roam-note-roadbook"]);
 if (deploy.code !== 0) process.exit(deploy.code);

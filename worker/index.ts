@@ -2,8 +2,11 @@
 import { handleImageOptimization, DEFAULT_DEVICE_SIZES, DEFAULT_IMAGE_SIZES } from "vinext/server/image-optimization";
 import handler from "vinext/server/app-router-entry";
 import { daxinganlingDays, initialDays as importedInitialDays, tibetDays } from "../app/roadbook-data";
+import { readMapResult, storeMapResult } from "./map-cache";
+import { manageShares, readPublicShare, revokeUserShares, sharePageAvailable } from "./shares";
 import { inputTipsToPois, rankAmapPois } from "./amap-search";
 import { extractHighwayPath, rankRouteServiceAreas, sampleRouteSearchPoints } from "./service-areas";
+export { ShareAlias } from "./share-alias";
 
 export interface Env {
   ASSETS: Fetcher;
@@ -13,7 +16,9 @@ export interface Env {
   ALLOWREGISTER?: string;
   allowregister?: string;
   SITE_PASSWORD?: string;
+  ROADBOOK_ADMIN_PASSWORD?: string;
   ROADBOOK_KV?: KVNamespace;
+  SHARE_ALIASES?: DurableObjectNamespace;
   DB: D1Database;
   IMAGES: {
     input(stream: ReadableStream): {
@@ -36,14 +41,6 @@ const SESSION_MAX_AGE = 60 * 60 * 24 * 30;
 const ROADBOOK_STORAGE_KEY = "roadbooks:default";
 const ROADBOOK_USER_STORAGE_PREFIX = "roadbooks:user:";
 const ADMIN_STARTER_BINDING_KEY = "roadbooks:admin-starters-v1";
-const STARTER_ROADBOOK_IDS = new Set([
-  "roadbook-69defbdbf04061086bd0cf71",
-  "roadbook-amap-686f74ae52f2600e6d48cbdd",
-  "roadbook-amap-6a6ac8888244b107b7cfb234",
-]);
-const SHARE_STORAGE_PREFIX = "roadbook-share:";
-const SHARE_INDEX_KEY = "roadbook-shares:index";
-const SHARE_LINK_TTL = 60 * 60 * 24 * 30;
 const AMAP_ROUTE_CACHE_TTL = 60 * 60 * 24;
 const AMAP_ROUTE_CACHE_PREFIX = "amap-route-v1:";
 const AMAP_ROUTE_MAX_POINTS = 480;
@@ -55,6 +52,7 @@ const USERNAME_STORAGE_PREFIX = "roadbook-user:username:";
 const USER_STORAGE_PREFIX = "roadbook-user:id:";
 const SESSION_STORAGE_PREFIX = "roadbook-session:";
 const ADMIN_USERNAME = "admin";
+const ADMIN_ID = "u_admin";
 // Cloudflare Workers Web Crypto currently caps PBKDF2 at 100,000 iterations.
 const PASSWORD_HASH_ITERATIONS = 100_000;
 
@@ -66,8 +64,6 @@ const PASSWORD_HASH_ITERATIONS = 100_000;
 const adminBootstrapPromises = new WeakMap<object, Promise<void>>();
 const adminUserCache = new WeakMap<object, { user: UserRecord | null; expiresAt: number }>();
 const ADMIN_USER_CACHE_TTL = 60 * 1000;
-const sharePreparationPromises = new WeakMap<object, Map<string, Promise<void>>>();
-
 type NormalizedRoute = {
   status: "1";
   info: "OK";
@@ -78,15 +74,6 @@ type NormalizedRoute = {
     path: Array<[number, number]>;
   };
 };
-type ShareStop = { id?: string; lng?: number; lat?: number };
-type ShareSnapshot = {
-  version: 1;
-  roadbook: { id?: string; title?: string; days: Array<{ stops?: ShareStop[] }> };
-  legs: Record<string, { distance?: number; duration?: number; tolls?: number }>;
-  paths?: Record<string, Array<[number, number]>>;
-  createdAt: string;
-};
-type ShareLinkRecord = { token: string; alias?: string; revoked?: boolean; roadbookId: string; roadbookTitle: string; createdAt: string; expiresAt: string; permanent?: boolean; ownerId?: string };
 type AMapSearchPayload = { status?: string; info?: string; pois?: unknown[]; [key: string]: unknown };
 type AMapCredentials = { jsKey: string; securityCode: string; webKey: string };
 type UserRecord = {
@@ -97,7 +84,7 @@ type UserRecord = {
   createdAt: string;
 };
 type SessionUserRecord = Pick<UserRecord, "id" | "username" | "amap" | "createdAt">;
-type SessionRecord = { userId: string; createdAt: string; user?: SessionUserRecord };
+type SessionRecord = { userId: string; createdAt: string; user?: SessionUserRecord; adminProof?: string };
 type RoadbookRecord = {
   id: string;
   title: string;
@@ -164,44 +151,14 @@ function normalizeAmapRoute(payload: unknown): NormalizedRoute | null {
   };
 }
 
-function shareRouteCacheKey(origin: string, destination: string, cacheScope = "") {
-  return `${AMAP_ROUTE_CACHE_PREFIX}${cacheScope}${origin}|${destination}|policy=0|ferry=0|waypoints=`;
+function mapResponseHeaders(ttl: number) {
+  return {
+    "Cache-Control": `private, max-age=${ttl}`,
+    Vary: "Cookie",
+  };
 }
 
-async function fetchShareRoute(env: Env, credentials: AMapCredentials | undefined, from: ShareStop, to: ShareStop, cacheScope = "") {
-  const webServiceKey = credentials?.webKey;
-  const origin = normalizeCoordinate(`${from.lng},${from.lat}`);
-  const destination = normalizeCoordinate(`${to.lng},${to.lat}`);
-  if (!webServiceKey || !origin || !destination) return null;
-
-  const cacheKey = shareRouteCacheKey(origin, destination, cacheScope);
-  if (env.ROADBOOK_KV) {
-    const cached = await env.ROADBOOK_KV.get(cacheKey, "json") as NormalizedRoute | null;
-    if (cached?.status === "1" && cached.route) return cached;
-  }
-
-  const routeUrl = new URL("https://restapi.amap.com/v5/direction/driving");
-  routeUrl.searchParams.set("key", webServiceKey);
-  routeUrl.searchParams.set("origin", origin);
-  routeUrl.searchParams.set("destination", destination);
-  routeUrl.searchParams.set("strategy", "0");
-  routeUrl.searchParams.set("ferry", "0");
-  routeUrl.searchParams.set("show_fields", "cost,navi,polyline");
-  routeUrl.searchParams.set("output", "json");
-
-  try {
-    const upstream = await fetch(routeUrl);
-    const payload = await upstream.json();
-    const normalized = normalizeAmapRoute(payload);
-    if (!upstream.ok || !normalized) return null;
-    if (env.ROADBOOK_KV) await env.ROADBOOK_KV.put(cacheKey, JSON.stringify(normalized), { expirationTtl: AMAP_ROUTE_CACHE_TTL });
-    return normalized;
-  } catch {
-    return null;
-  }
-}
-
-async function mapShareWithConcurrency<T, R>(items: T[], limit: number, task: (item: T) => Promise<R>) {
+async function mapWithConcurrency<T, R>(items: T[], limit: number, task: (item: T) => Promise<R>) {
   const results = new Array<R>(items.length);
   let nextIndex = 0;
   const worker = async () => {
@@ -213,95 +170,6 @@ async function mapShareWithConcurrency<T, R>(items: T[], limit: number, task: (i
   };
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, () => worker()));
   return results;
-}
-
-function shareRouteKey(stops: ShareStop[]) {
-  return stops.map((stop) => `${Number(stop.lng).toFixed(6)},${Number(stop.lat).toFixed(6)}`).join("|");
-}
-
-function hasDetailedSharePath(path: Array<[number, number]> | undefined, stops: ShareStop[]) {
-  // 旧分享中用地点直连作为临时占位；另一种旧数据会把整天的轨迹
-  // 直接截断为前 500 个点。两者都不能当作完整路线。
-  const destination = stops.at(-1);
-  const finalPoint = path?.at(-1);
-  if (!path || path.length <= Math.max(stops.length, 2) || !destination || !finalPoint
-    || typeof destination.lng !== "number" || typeof destination.lat !== "number") return false;
-  const lngDelta = (finalPoint[0] - destination.lng) * Math.cos(destination.lat * Math.PI / 180);
-  const latDelta = finalPoint[1] - destination.lat;
-  // 约 3.3 公里。高德路线的终点应远小于此误差；超过说明轨迹只保存了前半段。
-  return Math.hypot(lngDelta, latDelta) < 0.03;
-}
-
-async function prepareShareSnapshot(env: Env, token: string, initial: ShareSnapshot, credentials?: AMapCredentials, cacheScope = "") {
-  if (!env.ROADBOOK_KV || !credentials?.webKey) return;
-  const snapshot = JSON.parse(JSON.stringify(initial)) as ShareSnapshot;
-  const daysNeedingPath = snapshot.roadbook.days.filter((day) => {
-    const stops = day.stops ?? [];
-    return stops.length >= 2 && !hasDetailedSharePath(snapshot.paths?.[shareRouteKey(stops)], stops);
-  });
-  const tasks = snapshot.roadbook.days.flatMap((day) => (day.stops ?? []).slice(0, -1).flatMap((from, index) => {
-    const to = day.stops?.[index + 1];
-    if (!from.id || !to || typeof from.lng !== "number" || typeof from.lat !== "number" || typeof to.lng !== "number" || typeof to.lat !== "number") return [];
-    const existing = snapshot.legs[from.id];
-    const needsMetric = typeof existing?.distance !== "number" || typeof existing?.duration !== "number";
-    const needsPath = daysNeedingPath.includes(day);
-    return needsMetric || needsPath ? [{ from, to }] : [];
-  }));
-  if (!tasks.length) return;
-
-  const results = await mapShareWithConcurrency(tasks, 4, async ({ from, to }) => ({ id: from.id!, route: await fetchShareRoute(env, credentials, from, to, cacheScope) }));
-  const routeByStopId = new Map<string, NormalizedRoute>();
-  results.forEach(({ id, route }) => {
-    if (!route) return;
-    routeByStopId.set(id, route);
-    snapshot.legs[id] = {
-      distance: route.route.distance,
-      duration: route.route.duration,
-      ...(typeof route.route.tolls === "number" ? { tolls: route.route.tolls } : {}),
-    };
-  });
-  snapshot.roadbook.days.forEach((day) => {
-    const stops = day.stops ?? [];
-    const segments = stops.slice(0, -1).map((stop) => {
-      const route = routeByStopId.get(stop.id ?? "");
-      return route?.route.path ?? [];
-    });
-    // 一天里任意一段尚未返回时，不能把剩余片段拼成“完整”路线；
-    // 留空以便分享页继续轮询，直到整天的真实轨迹都齐全。
-    if (segments.length === stops.length - 1 && segments.every((segment) => segment.length >= 2)) {
-      const path = segments.flatMap((segment, index) => index === 0 ? segment : segment.slice(1));
-      // 必须从全程均匀取样，不能只保留起点附近的前 500 个点，
-      // 否则长途日程在总览上会显示成一小截断线。
-      snapshot.paths = { ...(snapshot.paths ?? {}), [shareRouteKey(stops)]: samplePolyline(path, AMAP_ROUTE_MAX_POINTS) };
-    }
-  });
-  await env.ROADBOOK_KV.put(`${SHARE_STORAGE_PREFIX}${token}`, JSON.stringify(snapshot), { expirationTtl: 60 * 60 * 24 * 30 });
-}
-
-function prepareShareSnapshotOnce(env: Env, token: string, snapshot: ShareSnapshot, credentials?: AMapCredentials, cacheScope = "") {
-  const namespace = kvObject(env);
-  if (!namespace) return Promise.resolve();
-
-  let pending = sharePreparationPromises.get(namespace);
-  if (!pending) {
-    pending = new Map();
-    sharePreparationPromises.set(namespace, pending);
-  }
-
-  // Share-page polling can read the same incomplete snapshot several times
-  // while route preparation is still running. Coalesce only identical snapshot
-  // versions so an edit to the same link can still prepare its newer contents.
-  const key = `${token}:${snapshot.createdAt}`;
-  const existing = pending.get(key);
-  if (existing) return existing;
-
-  let preparation: Promise<void>;
-  preparation = prepareShareSnapshot(env, token, snapshot, credentials, cacheScope).finally(() => {
-    if (pending?.get(key) === preparation) pending.delete(key);
-    if (pending?.size === 0) sharePreparationPromises.delete(namespace);
-  });
-  pending.set(key, preparation);
-  return preparation;
 }
 
 function toBase64Url(bytes: Uint8Array) {
@@ -346,7 +214,7 @@ function envAmapCredentials(env: Env): AMapCredentials {
   };
 }
 
-function getAmapCredentials(env: Env, user?: UserRecord | null) {
+function getAmapCredentials(env: Env, user?: SessionUserRecord | null) {
   return user?.amap ?? envAmapCredentials(env);
 }
 
@@ -446,7 +314,7 @@ async function verifyPassword(password: string, encoded: string) {
   }
 }
 
-function publicUser(user: UserRecord) {
+function publicUser(user: SessionUserRecord) {
   return { id: user.id, username: user.username, displayName: user.username };
 }
 
@@ -456,9 +324,9 @@ async function ensureAdmin(env: Env) {
   const envCredentials = envAmapCredentials(env);
   if (!existing) {
     const user: UserRecord = {
-      id: "u_admin",
+      id: ADMIN_ID,
       username: ADMIN_USERNAME,
-      passwordHash: await hashPassword("nsnkarlxu"),
+      passwordHash: "",
       amap: envCredentials,
       createdAt: new Date().toISOString(),
     };
@@ -472,6 +340,7 @@ async function ensureAdmin(env: Env) {
   const next: UserRecord = {
     ...existing,
     username: ADMIN_USERNAME,
+    passwordHash: "",
     amap: {
       jsKey: existing.amap?.jsKey || envCredentials.jsKey,
       securityCode: existing.amap?.securityCode || envCredentials.securityCode,
@@ -529,22 +398,12 @@ async function bindAdminStarterRoadbooks(env: Env, adminId: string) {
   await env.ROADBOOK_KV.put(ADMIN_STARTER_BINDING_KEY, "1");
 }
 
-async function claimLegacyShareLinks(env: Env, ownerId: string) {
-  if (!env.ROADBOOK_KV) return;
-  const links = await readShareIndex(env);
-  const unowned = links.some((link) => !link.ownerId);
-  if (unowned) await writeShareIndex(env, links.map((link) => link.ownerId ? link : { ...link, ownerId }));
-}
-
 async function ensureAdminData(env: Env, adminId: string) {
   const namespace = kvObject(env);
   if (!env.ROADBOOK_KV || !namespace) return;
   let bootstrap = adminBootstrapPromises.get(namespace);
   if (!bootstrap) {
-    bootstrap = (async () => {
-      await bindAdminStarterRoadbooks(env, adminId);
-      await claimLegacyShareLinks(env, adminId);
-    })();
+    bootstrap = bindAdminStarterRoadbooks(env, adminId);
     adminBootstrapPromises.set(namespace, bootstrap);
     bootstrap.catch(() => {
       if (adminBootstrapPromises.get(namespace) === bootstrap) adminBootstrapPromises.delete(namespace);
@@ -555,17 +414,7 @@ async function ensureAdminData(env: Env, adminId: string) {
 
 async function createSession(env: Env, user: UserRecord) {
   const token = randomToken(32);
-  const sessionUser: SessionUserRecord = {
-    id: user.id,
-    username: user.username,
-    amap: user.amap,
-    createdAt: user.createdAt,
-  };
-  await env.ROADBOOK_KV?.put(
-    `${SESSION_STORAGE_PREFIX}${token}`,
-    JSON.stringify({ userId: user.id, user: sessionUser, createdAt: new Date().toISOString() } satisfies SessionRecord),
-    { expirationTtl: SESSION_MAX_AGE },
-  );
+  await writeSession(env, token, user);
   return token;
 }
 
@@ -575,20 +424,25 @@ async function getSessionUser(request: Request, env: Env) {
   if (!token || !/^[A-Za-z0-9_-]{32,64}$/.test(token)) return null;
   const session = await env.ROADBOOK_KV.get(`${SESSION_STORAGE_PREFIX}${token}`, "json") as SessionRecord | null;
   if (!session?.userId) return null;
+  if (session.userId === ADMIN_ID || session.user?.username === ADMIN_USERNAME) {
+    const secret = env.ROADBOOK_ADMIN_PASSWORD;
+    if (!secret || !session.adminProof || session.adminProof !== await createAccessToken(secret, `roadbook-admin-session:${token}`)) return null;
+  }
   // New sessions carry the account data needed by normal requests (but never
   // the password hash), so an authenticated request only needs one KV read for
   // the session itself.
   // Old sessions fall back to the user record and continue to work until they
   // expire or the user logs in again.
   if (session.user?.id === session.userId && session.user.username && session.user.amap) {
-    return { ...session.user, passwordHash: "" } satisfies UserRecord;
+    return session.user;
   }
   const user = await getUserById(env, session.userId);
+  if (user?.username === ADMIN_USERNAME) return null;
   // Migrate sessions created before this optimization once, so an existing
   // login benefits without requiring the user to sign in again.
   if (user) {
     try {
-      await refreshSessionUser(env, request, user);
+      await writeSession(env, token, user);
     } catch {
       // A migration failure must not turn a valid existing session into a
       // failed request; the next request can retry it.
@@ -597,19 +451,21 @@ async function getSessionUser(request: Request, env: Env) {
   return user;
 }
 
-async function refreshSessionUser(env: Env, request: Request, user: UserRecord) {
-  if (!env.ROADBOOK_KV) return;
-  const token = getCookie(request, SESSION_COOKIE);
-  if (!token || !/^[A-Za-z0-9_-]{32,64}$/.test(token)) return;
+async function writeSession(env: Env, token: string, user: UserRecord) {
   const sessionUser: SessionUserRecord = {
     id: user.id,
     username: user.username,
     amap: user.amap,
     createdAt: user.createdAt,
   };
-  await env.ROADBOOK_KV.put(
+  const session: SessionRecord = { userId: user.id, user: sessionUser, createdAt: new Date().toISOString() };
+  if (user.username === ADMIN_USERNAME) {
+    if (!env.ROADBOOK_ADMIN_PASSWORD) throw new Error("admin_password_unconfigured");
+    session.adminProof = await createAccessToken(env.ROADBOOK_ADMIN_PASSWORD, `roadbook-admin-session:${token}`);
+  }
+  await env.ROADBOOK_KV?.put(
     `${SESSION_STORAGE_PREFIX}${token}`,
-    JSON.stringify({ userId: user.id, user: sessionUser, createdAt: new Date().toISOString() } satisfies SessionRecord),
+    JSON.stringify(session),
     { expirationTtl: SESSION_MAX_AGE },
   );
 }
@@ -628,17 +484,11 @@ function userRoadbookStorageKey(userId: string) {
   return `${ROADBOOK_USER_STORAGE_PREFIX}${userId}`;
 }
 
-function isUnmodifiedStarterCollection(value: unknown) {
-  if (!Array.isArray(value) || value.length !== STARTER_ROADBOOK_IDS.size) return false;
-  const ids = value.map((item) => item && typeof item === "object" && typeof (item as { id?: unknown }).id === "string" ? (item as { id: string }).id : "");
-  return new Set(ids).size === STARTER_ROADBOOK_IDS.size && ids.every((id) => STARTER_ROADBOOK_IDS.has(id));
-}
-
-function amapCacheScope(user?: UserRecord | null) {
+function amapCacheScope(user?: SessionUserRecord | null) {
   return user ? `user:${user.id}:` : "";
 }
 
-async function createAccessToken(password: string) {
+async function createAccessToken(password: string, scope = "roadbook-access") {
   const key = await crypto.subtle.importKey(
     "raw",
     new TextEncoder().encode(password),
@@ -646,30 +496,13 @@ async function createAccessToken(password: string) {
     false,
     ["sign"],
   );
-  const signature = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode("roadbook-access"));
+  const signature = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(scope));
   return toBase64Url(new Uint8Array(signature));
 }
 
 function getCookie(request: Request, name: string) {
   const cookieHeader = request.headers.get("Cookie") ?? "";
   return cookieHeader.split(";").map((part) => part.trim()).find((part) => part.startsWith(`${name}=`))?.slice(name.length + 1);
-}
-
-function isShareSnapshot(value: unknown): value is ShareSnapshot {
-  if (!value || typeof value !== "object") return false;
-  const snapshot = value as Record<string, unknown>;
-  return snapshot.version === 1 && typeof snapshot.createdAt === "string" && Boolean(snapshot.roadbook && typeof snapshot.roadbook === "object" && Array.isArray((snapshot.roadbook as { days?: unknown }).days)) && Boolean(snapshot.legs && typeof snapshot.legs === "object");
-}
-
-async function readShareIndex(env: Env) {
-  if (!env.ROADBOOK_KV) return [] as ShareLinkRecord[];
-  const value = await env.ROADBOOK_KV.get(SHARE_INDEX_KEY, "json") as unknown;
-  if (!Array.isArray(value)) return [];
-  return value.filter((item): item is ShareLinkRecord => Boolean(item && typeof item === "object"
-    && typeof (item as ShareLinkRecord).token === "string"
-    && typeof (item as ShareLinkRecord).roadbookTitle === "string"
-    && typeof (item as ShareLinkRecord).createdAt === "string"
-    && typeof (item as ShareLinkRecord).expiresAt === "string"));
 }
 
 async function listKvKeys(env: Env, prefix: string) {
@@ -698,29 +531,19 @@ async function deleteUserSessions(env: Env, userId: string) {
 
 async function deleteUserData(env: Env, user: UserRecord) {
   if (!env.ROADBOOK_KV) return;
-  const shareIndex = await readShareIndex(env);
-  const ownedLinks = shareIndex.filter((link) => link.ownerId === user.id);
+
   await Promise.all([
     env.ROADBOOK_KV.delete(userByUsernameKey(user.username)),
     env.ROADBOOK_KV.delete(userByIdKey(user.id)),
     env.ROADBOOK_KV.delete(userRoadbookStorageKey(user.id)),
     deleteUserSessions(env, user.id),
+    revokeUserShares(env.ROADBOOK_KV, user.id),
     deleteKvKeys(env, [
       ...await listKvKeys(env, `${AMAP_ROUTE_CACHE_PREFIX}user:${user.id}:`),
       ...await listKvKeys(env, `${AMAP_SEARCH_CACHE_PREFIX}user:${user.id}:`),
       ...await listKvKeys(env, `${AMAP_SERVICE_AREA_CACHE_PREFIX}user:${user.id}:`),
-      ...ownedLinks.map((link) => `${SHARE_STORAGE_PREFIX}${link.token}`),
     ]),
   ]);
-  if (ownedLinks.length) {
-    const retained = shareIndex.filter((link) => link.ownerId !== user.id);
-    const aliasReservations = ownedLinks.filter((link) => link.alias).map((link) => ({ ...link, revoked: true }));
-    await writeShareIndex(env, [...retained, ...aliasReservations]);
-  }
-}
-
-async function writeShareIndex(env: Env, links: ShareLinkRecord[]) {
-  if (env.ROADBOOK_KV) await env.ROADBOOK_KV.put(SHARE_INDEX_KEY, JSON.stringify(links));
 }
 
 function isPublicAssetPath(pathname: string) {
@@ -729,67 +552,6 @@ function isPublicAssetPath(pathname: string) {
 
 function isStaticAssetPath(pathname: string) {
   return pathname !== "/_vinext/image" && isPublicAssetPath(pathname);
-}
-
-function isShareToken(value: string) {
-  return /^[A-Za-z0-9_-]{16,64}$/.test(value);
-}
-
-function normalizeShareAlias(value: string) {
-  const trimmed = value.normalize("NFKC").trim();
-  if (!trimmed) return "";
-  const alias = trimmed.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "");
-  const length = [...alias].length;
-  return length >= 2 && length <= 32 ? alias : null;
-}
-
-const SHARE_ALIAS_ADJECTIVES = ["blue", "quiet", "sunny", "happy", "little", "green", "warm", "bright", "swift", "soft", "golden", "gentle"];
-const SHARE_ALIAS_NOUNS = ["river", "panda", "cloud", "maple", "island", "breeze", "trail", "peach", "harbor", "sunset", "forest", "comet"];
-
-function randomInteger(max: number) {
-  const bytes = new Uint32Array(1);
-  crypto.getRandomValues(bytes);
-  return bytes[0] % max;
-}
-
-function generateShareAlias(index: ShareLinkRecord[], token: string) {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    const alias = `${SHARE_ALIAS_ADJECTIVES[randomInteger(SHARE_ALIAS_ADJECTIVES.length)]}-${SHARE_ALIAS_NOUNS[randomInteger(SHARE_ALIAS_NOUNS.length)]}-${randomInteger(90) + 10}`;
-    if (!index.some((link) => link.alias === alias || link.token === alias) && alias !== token) return alias;
-  }
-  throw new Error("share_alias_generation_failed");
-}
-
-async function resolveShareReference(env: Env, reference: string) {
-  const index = await readShareIndex(env);
-  const aliasLink = index.find((link) => link.alias === reference);
-  if (aliasLink) return aliasLink.revoked ? null : aliasLink.token;
-  return isShareToken(reference) ? reference : null;
-}
-
-function isInlineShareSnapshot(value: string) {
-  try {
-    const base64 = value.replaceAll("-", "+").replaceAll("_", "/").padEnd(Math.ceil(value.length / 4) * 4, "=");
-    const bytes = Uint8Array.from(atob(base64), (character) => character.charCodeAt(0));
-    return isShareSnapshot(JSON.parse(new TextDecoder().decode(bytes)));
-  } catch {
-    return false;
-  }
-}
-
-async function isPublicShareRequest(url: URL, method: string, env: Env) {
-  if (method !== "GET") return false;
-  if (url.pathname === "/api/amap-config") return true;
-
-  const parameter = url.pathname === "/" ? url.searchParams.get("share") : url.pathname === "/api/shares" ? url.searchParams.get("token") : null;
-  if (!parameter) return false;
-  if (url.pathname === "/" && isInlineShareSnapshot(parameter)) return true;
-  if (!env.ROADBOOK_KV) return false;
-
-  const token = await resolveShareReference(env, parameter);
-  if (!token) return false;
-  const snapshot = await env.ROADBOOK_KV.get(`${SHARE_STORAGE_PREFIX}${token}`, "json");
-  return isShareSnapshot(snapshot);
 }
 
 async function isAuthorized(request: Request, password: string) {
@@ -824,6 +586,12 @@ const worker = {
     // every JavaScript, CSS, and favicon request.
     if (isStaticAssetPath(url.pathname)) return handler.fetch(request, env, ctx);
 
+    const shareReference = url.searchParams.get("token")?.trim();
+    if (request.method === "GET" && url.pathname === "/api/shares" && shareReference) {
+      return readPublicShare(env.ROADBOOK_KV, shareReference, env.SHARE_ALIASES);
+    }
+    const canOpenSharePage = () => request.method === "GET" && url.pathname === "/" && url.searchParams.has("share")
+      && sharePageAvailable(url.searchParams.get("share")!, env.ROADBOOK_KV, env.SHARE_ALIASES);
     const configuredPassword = env.SITE_PASSWORD?.trim();
     const allowRegister = isRegistrationAllowed(env);
     const accountMode = await accountAuthEnabled(env);
@@ -842,7 +610,10 @@ const worker = {
         const username = normalizeUsername(body.username);
         const password = typeof body.password === "string" ? body.password : "";
         const user = username === ADMIN_USERNAME && admin ? admin : await getUserByUsername(env, username);
-        if (!user || !password || !await verifyPassword(password, user.passwordHash)) {
+        const validPassword = user && password && (username === ADMIN_USERNAME
+          ? Boolean(env.ROADBOOK_ADMIN_PASSWORD) && constantTimeEqual(new TextEncoder().encode(password), new TextEncoder().encode(env.ROADBOOK_ADMIN_PASSWORD))
+          : await verifyPassword(password, user.passwordHash));
+        if (!user || !validPassword) {
           return Response.json({ ok: false, error: "invalid_credentials" }, { status: 401, headers: { "Cache-Control": "no-store" } });
         }
         const sessionToken = await createSession(env, user);
@@ -879,7 +650,6 @@ const worker = {
           createdAt: new Date().toISOString(),
         };
         await putUser(env, user);
-        await env.ROADBOOK_KV?.put(userRoadbookStorageKey(user.id), "[]");
         const sessionToken = await createSession(env, user);
         currentUser = user;
         return Response.json({ ok: true, user: publicUser(user) }, { status: 201, headers: { "Set-Cookie": `${SESSION_COOKIE}=${sessionToken}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${SESSION_MAX_AGE}`, "Cache-Control": "no-store" } });
@@ -946,7 +716,7 @@ const worker = {
         }
       }
 
-      if (!currentUser && !isPublicAssetPath(url.pathname) && !await isPublicShareRequest(url, request.method, env) && url.pathname !== "/api/amap-config") return accountPage(allowRegister);
+      if (!currentUser && !isPublicAssetPath(url.pathname) && url.pathname !== "/api/amap-config" && !await canOpenSharePage()) return accountPage(allowRegister);
     }
 
     if (!accountMode && configuredPassword && url.pathname === "/api/auth/login" && request.method === "POST") {
@@ -966,96 +736,10 @@ const worker = {
       return Response.json({ ok: true }, { headers: { "Set-Cookie": `${ACCESS_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0` } });
     }
 
-    if (!accountMode && configuredPassword && !isPublicAssetPath(url.pathname) && !await isPublicShareRequest(url, request.method, env) && !await isAuthorized(request, configuredPassword)) return passwordPage();
+    if (!accountMode && configuredPassword && !isPublicAssetPath(url.pathname) && !(url.pathname === "/api/amap-config" && request.method === "GET") && !await canOpenSharePage() && !await isAuthorized(request, configuredPassword)) return passwordPage();
 
-    if (url.pathname === "/api/shares" && request.method === "POST") {
-      if (!env.ROADBOOK_KV) return Response.json({ ok: false, error: "storage_unconfigured" }, { status: 503 });
-      let payload: unknown;
-      try {
-        payload = await request.json();
-      } catch {
-        return Response.json({ ok: false, error: "invalid_json" }, { status: 400 });
-      }
-      const requestBody = payload && typeof payload === "object" ? payload as { snapshot?: unknown; alias?: unknown } : {};
-      const snapshot = isShareSnapshot(payload) ? payload : requestBody.snapshot;
-      if (!isShareSnapshot(snapshot)) return Response.json({ ok: false, error: "invalid_snapshot" }, { status: 400 });
-      if (requestBody.alias !== undefined && typeof requestBody.alias !== "string") return Response.json({ ok: false, error: "invalid_alias" }, { status: 400 });
-      const requestedAlias = normalizeShareAlias(typeof requestBody.alias === "string" ? requestBody.alias : "");
-      if (requestedAlias === null) return Response.json({ ok: false, error: "invalid_alias" }, { status: 400 });
-      const tokenBytes = new Uint8Array(18);
-      crypto.getRandomValues(tokenBytes);
-      const token = toBase64Url(tokenBytes);
-      const index = await readShareIndex(env);
-      const alias = requestedAlias || generateShareAlias(index, token);
-      if (index.some((link) => link.alias === alias || link.token === alias) || alias === token) {
-        return Response.json({ ok: false, error: "alias_taken" }, { status: 409, headers: { "Cache-Control": "no-store" } });
-      }
-      const expiresAt = new Date(Date.now() + SHARE_LINK_TTL * 1000).toISOString();
-      await env.ROADBOOK_KV.put(`${SHARE_STORAGE_PREFIX}${token}`, JSON.stringify(snapshot), { expirationTtl: SHARE_LINK_TTL });
-      await writeShareIndex(env, [{ token, alias, roadbookId: snapshot.roadbook.id ?? "", roadbookTitle: snapshot.roadbook.title ?? "未命名路书", createdAt: snapshot.createdAt, expiresAt, ...(currentUser ? { ownerId: currentUser.id } : {}) }, ...index.filter((link) => link.token !== token)]);
-      ctx.waitUntil(prepareShareSnapshotOnce(env, token, snapshot, currentUser ? getAmapCredentials(env, currentUser) : envAmapCredentials(env), amapCacheScope(currentUser)));
-      return Response.json({ ok: true, token, alias }, { headers: { "Cache-Control": "no-store" } });
-    }
-
-    if (url.pathname === "/api/shares" && request.method === "PUT") {
-      if (!env.ROADBOOK_KV) return Response.json({ ok: false, error: "storage_unconfigured" }, { status: 503 });
-      const token = url.searchParams.get("token")?.trim() ?? "";
-      if (!token || !/^[A-Za-z0-9_-]{16,64}$/.test(token)) return Response.json({ ok: false, error: "invalid_token" }, { status: 400 });
-      let snapshot: unknown;
-      try {
-        snapshot = await request.json();
-      } catch {
-        return Response.json({ ok: false, error: "invalid_json" }, { status: 400 });
-      }
-      if (!isShareSnapshot(snapshot)) return Response.json({ ok: false, error: "invalid_snapshot" }, { status: 400 });
-      const existing = await env.ROADBOOK_KV.get(`${SHARE_STORAGE_PREFIX}${token}`);
-      if (existing === null) return Response.json({ ok: false, error: "share_not_found" }, { status: 404 });
-      const index = await readShareIndex(env);
-      const existingLink = index.find((link) => link.token === token);
-      if (accountMode && (!currentUser || existingLink?.ownerId !== currentUser.id)) return Response.json({ ok: false, error: "share_not_found" }, { status: 404 });
-      // 固定分享链接由索引中的 permanent 标记控制；普通分享仍保持 30 天失效策略。
-      await env.ROADBOOK_KV.put(
-        `${SHARE_STORAGE_PREFIX}${token}`,
-        JSON.stringify(snapshot),
-        existingLink?.permanent ? undefined : { expirationTtl: SHARE_LINK_TTL },
-      );
-      await writeShareIndex(env, index.map((link) => link.token === token ? { ...link, roadbookId: snapshot.roadbook.id ?? link.roadbookId, roadbookTitle: snapshot.roadbook.title ?? link.roadbookTitle } : link));
-      ctx.waitUntil(prepareShareSnapshotOnce(env, token, snapshot, currentUser ? getAmapCredentials(env, currentUser) : envAmapCredentials(env), amapCacheScope(currentUser)).catch(() => undefined));
-      return Response.json({ ok: true }, { headers: { "Cache-Control": "no-store" } });
-    }
-
-    if (url.pathname === "/api/shares" && request.method === "GET") {
-      if (!env.ROADBOOK_KV) return Response.json({ ok: false, error: "storage_unconfigured" }, { status: 503 });
-      const token = url.searchParams.get("token")?.trim() ?? "";
-      if (!token) {
-        const links = await readShareIndex(env);
-        const visibleLinks = links.filter((link) => !link.revoked);
-        const ownerId = currentUser?.id;
-        return Response.json({ ok: true, links: accountMode && ownerId ? visibleLinks.filter((link) => link.ownerId === ownerId) : visibleLinks }, { headers: { "Cache-Control": "no-store" } });
-      }
-      const resolvedToken = await resolveShareReference(env, token);
-      if (!resolvedToken) return Response.json({ ok: false, error: "share_not_found" }, { status: 404, headers: { "Cache-Control": "no-store" } });
-      const snapshot = await env.ROADBOOK_KV.get(`${SHARE_STORAGE_PREFIX}${resolvedToken}`, "json");
-      if (!isShareSnapshot(snapshot)) return Response.json({ ok: false, error: "share_not_found" }, { status: 404 });
-      if (currentUser || !accountMode) ctx.waitUntil(prepareShareSnapshotOnce(env, resolvedToken, snapshot, currentUser ? getAmapCredentials(env, currentUser) : envAmapCredentials(env), amapCacheScope(currentUser)).catch(() => undefined));
-      return Response.json({ ok: true, snapshot }, { headers: { "Cache-Control": "no-store" } });
-    }
-
-    if (url.pathname === "/api/shares" && request.method === "DELETE") {
-      if (!env.ROADBOOK_KV) return Response.json({ ok: false, error: "storage_unconfigured" }, { status: 503 });
-      const token = url.searchParams.get("token")?.trim() ?? "";
-      if (!token || !/^[A-Za-z0-9_-]{16,64}$/.test(token)) return Response.json({ ok: false, error: "invalid_token" }, { status: 400 });
-      const existing = await env.ROADBOOK_KV.get(`${SHARE_STORAGE_PREFIX}${token}`);
-      if (existing === null) return Response.json({ ok: false, error: "share_not_found" }, { status: 404 });
-      const existingLink = (await readShareIndex(env)).find((link) => link.token === token);
-      if (accountMode && (!currentUser || existingLink?.ownerId !== currentUser.id)) return Response.json({ ok: false, error: "share_not_found" }, { status: 404 });
-      await env.ROADBOOK_KV.delete(`${SHARE_STORAGE_PREFIX}${token}`);
-      const index = await readShareIndex(env);
-      await writeShareIndex(env, index.flatMap((link) => {
-        if (link.token !== token) return [link];
-        return link.alias ? [{ ...link, revoked: true }] : [];
-      }));
-      return Response.json({ ok: true }, { headers: { "Cache-Control": "no-store" } });
+    if (url.pathname === "/api/shares" && ["GET", "POST", "PUT", "DELETE"].includes(request.method)) {
+      return manageShares(request, env.ROADBOOK_KV, currentUser?.id, env.SHARE_ALIASES);
     }
 
     if (url.pathname === "/api/roadbooks" && request.method === "GET") {
@@ -1066,18 +750,9 @@ const worker = {
       // 空白路书开始，避免把旧用户的数据带入新账号。
       if (accountMode && currentUser?.username === ADMIN_USERNAME && !Array.isArray(roadbooks)) {
         const legacyRoadbooks = await env.ROADBOOK_KV.get(ROADBOOK_STORAGE_KEY, "json");
-        if (Array.isArray(legacyRoadbooks)) {
-          roadbooks = legacyRoadbooks;
-          await env.ROADBOOK_KV.put(storageKey, JSON.stringify(legacyRoadbooks));
-        }
+        if (Array.isArray(legacyRoadbooks)) roadbooks = legacyRoadbooks;
       }
-      // 旧版本曾把三个内置示例写进每个新账号的 KV。只清理这组完全未修改的
-      // 示例，避免误删用户后来创建或编辑过的自有路书。
-      if (accountMode && currentUser && currentUser.username !== ADMIN_USERNAME && isUnmodifiedStarterCollection(roadbooks)) {
-        roadbooks = [];
-        await env.ROADBOOK_KV.put(storageKey, "[]");
-      }
-      return Response.json({ ok: true, roadbooks: Array.isArray(roadbooks) ? roadbooks : null }, { headers: { "Cache-Control": "no-store" } });
+      return Response.json({ ok: true, roadbooks: Array.isArray(roadbooks) ? roadbooks : accountMode ? [] : null }, { headers: { "Cache-Control": "no-store" } });
     }
 
     if (url.pathname === "/api/roadbooks" && request.method === "PUT") {
@@ -1108,16 +783,18 @@ const worker = {
         webKey: trimCredential(body.webKey),
       } satisfies AMapCredentials;
       if (!amap.jsKey || !amap.securityCode) return Response.json({ ok: false, error: "invalid_credentials" }, { status: 400 });
+      const storedUser = await getUserById(env, currentUser.id);
+      if (!storedUser) return Response.json({ ok: false, error: "account_required" }, { status: 401 });
       const nextUser: UserRecord = {
-        ...currentUser,
+        ...storedUser,
         amap: {
           jsKey: amap.jsKey,
           securityCode: amap.securityCode,
-          webKey: body.clearWebKey === true ? "" : amap.webKey || currentUser.amap.webKey,
+          webKey: body.clearWebKey === true ? "" : amap.webKey || storedUser.amap.webKey,
         },
       };
       await putUser(env, nextUser);
-      await refreshSessionUser(env, request, nextUser);
+      await writeSession(env, getCookie(request, SESSION_COOKIE)!, nextUser);
       currentUser = nextUser;
       return Response.json({ ok: true, jsKey: nextUser.amap.jsKey, securityCode: nextUser.amap.securityCode, webKey: nextUser.amap.webKey }, { headers: { "Cache-Control": "no-store" } });
     }
@@ -1138,12 +815,8 @@ const worker = {
 
       const validWaypoints = waypoints.filter((point): point is string => Boolean(point));
       const cacheKey = `${AMAP_ROUTE_CACHE_PREFIX}${amapCacheScope(currentUser)}${origin}|${destination}|policy=${policy}|ferry=${ferry}|waypoints=${validWaypoints.join(";")}`;
-      if (env.ROADBOOK_KV) {
-        const cached = await env.ROADBOOK_KV.get(cacheKey, "json") as NormalizedRoute | null;
-        if (cached?.status === "1" && cached.route) {
-          return Response.json(routePayload(cached, includePath), { headers: { "Cache-Control": `${accountMode ? "private" : "public"}, max-age=${AMAP_ROUTE_CACHE_TTL}`, "X-Route-Cache": "HIT" } });
-        }
-      }
+      const cached = readMapResult<NormalizedRoute>(env.ROADBOOK_KV ?? env.ASSETS, cacheKey);
+      if (cached) return Response.json(routePayload(cached, includePath), { headers: { ...mapResponseHeaders(AMAP_ROUTE_CACHE_TTL), "X-Route-Cache": "HIT" } });
 
       const routeUrl = new URL("https://restapi.amap.com/v5/direction/driving");
       routeUrl.searchParams.set("key", webServiceKey);
@@ -1171,11 +844,11 @@ const worker = {
       }
       const response = Response.json(routePayload(normalized, includePath), {
         headers: {
-          "Cache-Control": `${accountMode ? "private" : "public"}, max-age=${AMAP_ROUTE_CACHE_TTL}`,
-          "X-Route-Cache": env.ROADBOOK_KV ? "MISS" : "BYPASS",
+          ...mapResponseHeaders(AMAP_ROUTE_CACHE_TTL),
+          "X-Route-Cache": "MISS",
         },
       });
-      if (env.ROADBOOK_KV) ctx.waitUntil(env.ROADBOOK_KV.put(cacheKey, JSON.stringify(normalized), { expirationTtl: AMAP_ROUTE_CACHE_TTL }));
+      storeMapResult(env.ROADBOOK_KV ?? env.ASSETS, cacheKey, normalized, AMAP_ROUTE_CACHE_TTL);
       return response;
     }
 
@@ -1187,10 +860,9 @@ const worker = {
       if (!keyword) return Response.json({ status: "0", info: "keywords is required", pois: [] }, { status: 400 });
       if (!webServiceKey) return Response.json({ status: "0", info: "web service key is not configured", pois: [] }, { status: 503 });
       const searchCacheKey = `${AMAP_SEARCH_CACHE_PREFIX}${amapCacheScope(currentUser)}${keyword.replace(/\s+/g, " ").toLocaleLowerCase()}|${city.toLocaleLowerCase()}|${location ?? "national"}`;
-      if (env.ROADBOOK_KV) {
-        const cached = await env.ROADBOOK_KV.get(searchCacheKey, "json") as AMapSearchPayload | null;
-        if (cached) return Response.json(cached, { headers: { "Cache-Control": `${accountMode ? "private" : "public"}, max-age=${AMAP_SEARCH_CACHE_TTL}`, "X-Search-Cache": "HIT" } });
-      }
+      const mapNamespace = env.ROADBOOK_KV ?? env.ASSETS;
+      const cached = readMapResult<AMapSearchPayload>(mapNamespace, searchCacheKey);
+      if (cached) return Response.json(cached, { headers: { ...mapResponseHeaders(AMAP_SEARCH_CACHE_TTL), "X-Search-Cache": "HIT" } });
 
       const textUrl = new URL("https://restapi.amap.com/v3/place/text");
       textUrl.searchParams.set("key", webServiceKey);
@@ -1244,8 +916,8 @@ const worker = {
       if (!successfulUpstream) return Response.json({ status: "0", info: "amap search failed", pois: [] }, { status: 502 });
 
       const payload = { status: "1", info: "OK", pois: rankAmapPois(batches, keyword) } satisfies AMapSearchPayload;
-      if (env.ROADBOOK_KV) ctx.waitUntil(env.ROADBOOK_KV.put(searchCacheKey, JSON.stringify(payload), { expirationTtl: AMAP_SEARCH_CACHE_TTL }));
-      return Response.json(payload, { headers: { "Cache-Control": `${accountMode ? "private" : "public"}, max-age=${AMAP_SEARCH_CACHE_TTL}`, "X-Search-Cache": env.ROADBOOK_KV ? "MISS" : "BYPASS" } });
+      storeMapResult(mapNamespace, searchCacheKey, payload, AMAP_SEARCH_CACHE_TTL);
+      return Response.json(payload, { headers: { ...mapResponseHeaders(AMAP_SEARCH_CACHE_TTL), "X-Search-Cache": "MISS" } });
     }
 
     if (url.pathname === "/api/amap/service-areas" && request.method === "GET") {
@@ -1256,10 +928,9 @@ const worker = {
       if (!origin || !destination) return Response.json({ status: "0", info: "invalid route parameters", highway: false, serviceAreas: [] }, { status: 400 });
 
       const cacheKey = `${AMAP_SERVICE_AREA_CACHE_PREFIX}${amapCacheScope(currentUser)}${origin}|${destination}|policy=0`;
-      if (env.ROADBOOK_KV) {
-        const cached = await env.ROADBOOK_KV.get(cacheKey, "json") as { status?: string; highway?: boolean; serviceAreas?: unknown[] } | null;
-        if (cached?.status === "1") return Response.json(cached, { headers: { "Cache-Control": `${accountMode ? "private" : "public"}, max-age=${AMAP_SERVICE_AREA_CACHE_TTL}`, "X-Service-Area-Cache": "HIT" } });
-      }
+      const mapNamespace = env.ROADBOOK_KV ?? env.ASSETS;
+      const cached = readMapResult<{ status: string; highway: boolean; serviceAreas: unknown[] }>(mapNamespace, cacheKey);
+      if (cached) return Response.json(cached, { headers: { ...mapResponseHeaders(AMAP_SERVICE_AREA_CACHE_TTL), "X-Service-Area-Cache": "HIT" } });
 
       const routeUrl = new URL("https://restapi.amap.com/v5/direction/driving");
       routeUrl.searchParams.set("key", webServiceKey);
@@ -1276,12 +947,12 @@ const worker = {
       const highwayPath = extractHighwayPath(routePayload);
       if (highwayPath.length < 2) {
         const payload = { status: "1", info: "OK", highway: false, serviceAreas: [] };
-        if (env.ROADBOOK_KV) ctx.waitUntil(env.ROADBOOK_KV.put(cacheKey, JSON.stringify(payload), { expirationTtl: AMAP_SERVICE_AREA_CACHE_TTL }));
-        return Response.json(payload, { headers: { "Cache-Control": `${accountMode ? "private" : "public"}, max-age=${AMAP_SERVICE_AREA_CACHE_TTL}` } });
+        storeMapResult(mapNamespace, cacheKey, payload, AMAP_SERVICE_AREA_CACHE_TTL);
+        return Response.json(payload, { headers: mapResponseHeaders(AMAP_SERVICE_AREA_CACHE_TTL) });
       }
 
       const searchPoints = sampleRouteSearchPoints(highwayPath);
-      const poiBatches = await mapShareWithConcurrency(searchPoints, 3, async ([lng, lat]) => {
+      const poiBatches = await mapWithConcurrency(searchPoints, 3, async ([lng, lat]) => {
         const aroundUrl = new URL("https://restapi.amap.com/v3/place/around");
         aroundUrl.searchParams.set("key", webServiceKey);
         aroundUrl.searchParams.set("location", `${lng.toFixed(6)},${lat.toFixed(6)}`);
@@ -1294,17 +965,20 @@ const worker = {
         aroundUrl.searchParams.set("output", "json");
         try {
           const response = await fetch(aroundUrl);
-          if (!response.ok) return [] as unknown[];
+          if (!response.ok) return null;
           const payload = await response.json() as { status?: string; pois?: unknown[] };
-          return payload.status === "1" && Array.isArray(payload.pois) ? payload.pois : [];
+          return payload.status === "1" && Array.isArray(payload.pois) ? payload.pois : null;
         } catch {
-          return [] as unknown[];
+          return null;
         }
       });
+      if (poiBatches.some((batch) => batch === null)) {
+        return Response.json({ status: "0", info: "service area search incomplete" }, { status: 502, headers: { "Cache-Control": "no-store" } });
+      }
       const serviceAreas = rankRouteServiceAreas(poiBatches.flat(), highwayPath);
       const payload = { status: "1", info: "OK", highway: true, serviceAreas };
-      if (env.ROADBOOK_KV) ctx.waitUntil(env.ROADBOOK_KV.put(cacheKey, JSON.stringify(payload), { expirationTtl: AMAP_SERVICE_AREA_CACHE_TTL }));
-      return Response.json(payload, { headers: { "Cache-Control": `${accountMode ? "private" : "public"}, max-age=${AMAP_SERVICE_AREA_CACHE_TTL}`, "X-Service-Area-Cache": env.ROADBOOK_KV ? "MISS" : "BYPASS" } });
+      storeMapResult(mapNamespace, cacheKey, payload, AMAP_SERVICE_AREA_CACHE_TTL);
+      return Response.json(payload, { headers: { ...mapResponseHeaders(AMAP_SERVICE_AREA_CACHE_TTL), "X-Service-Area-Cache": "MISS" } });
     }
 
     if (url.pathname === "/api/amap-config") {

@@ -1,3 +1,4 @@
+import { createAliasNamespace } from "./helpers/share-aliases.mjs";
 import assert from "node:assert/strict";
 import { readdir } from "node:fs/promises";
 import test from "node:test";
@@ -48,7 +49,11 @@ test("server-renders the roadbook workspace", async () => {
 });
 
 test("does not ship the starter preview surface", async () => {
-  assert.deepEqual(await readdir(new URL("../app/_sites-preview", import.meta.url)), []);
+  const entries = await readdir(new URL("../app/_sites-preview", import.meta.url)).catch((error) => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  assert.deepEqual(entries, []);
 });
 
 test("stores share snapshots behind a short token", async () => {
@@ -57,14 +62,21 @@ test("stores share snapshots behind a short token", async () => {
   const { default: worker } = await import(workerUrl.href);
   const records = new Map();
   const kv = {
-    async put(key, value) { records.set(key, JSON.parse(value)); },
-    async get(key) { return records.get(key) ?? null; },
+    async put(key, value, options = {}) { records.set(key, { value, metadata: options.metadata }); },
+    async get(key, type) {
+      const row = records.get(key);
+      return row ? (type === "json" ? JSON.parse(row.value) : row.value) : null;
+    },
+    async list({ prefix }) {
+      return { list_complete: true, keys: [...records].filter(([key]) => key.startsWith(prefix)).map(([name, row]) => ({ name, metadata: row.metadata })) };
+    },
     async delete(key) { records.delete(key); },
   };
   const snapshot = { version: 1, roadbook: { days: [] }, legs: {}, createdAt: new Date().toISOString() };
+  const env = { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) }, ROADBOOK_KV: kv, SHARE_ALIASES: createAliasNamespace() };
   const createResponse = await worker.fetch(
     new Request("http://localhost/api/shares", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(snapshot) }),
-    { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) }, ROADBOOK_KV: kv },
+    env,
     { waitUntil() {}, passThroughOnException() {} },
   );
   assert.equal(createResponse.status, 200);
@@ -75,55 +87,55 @@ test("stores share snapshots behind a short token", async () => {
   const updatedSnapshot = { ...snapshot, legs: { "stop-1": { distance: 1200, duration: 90 } } };
   const updateResponse = await worker.fetch(
     new Request(`http://localhost/api/shares?token=${token}`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(updatedSnapshot) }),
-    { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) }, ROADBOOK_KV: kv },
+    env,
     { waitUntil() {}, passThroughOnException() {} },
   );
   assert.equal(updateResponse.status, 200);
 
   const readResponse = await worker.fetch(
     new Request(`http://localhost/api/shares?token=${token}`),
-    { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) }, ROADBOOK_KV: kv },
+    env,
     { waitUntil() {}, passThroughOnException() {} },
   );
   assert.equal(readResponse.status, 200);
   assert.deepEqual((await readResponse.json()).snapshot, updatedSnapshot);
 
-  const listResponse = await worker.fetch(new Request("http://localhost/api/shares"), { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) }, ROADBOOK_KV: kv }, { waitUntil() {}, passThroughOnException() {} });
+  const listResponse = await worker.fetch(new Request("http://localhost/api/shares"), env, { waitUntil() {}, passThroughOnException() {} });
   assert.equal(listResponse.status, 200);
   assert.equal((await listResponse.json()).links.length, 1);
 
-  const revokeResponse = await worker.fetch(new Request(`http://localhost/api/shares?token=${token}`, { method: "DELETE" }), { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) }, ROADBOOK_KV: kv }, { waitUntil() {}, passThroughOnException() {} });
+  const revokeResponse = await worker.fetch(new Request(`http://localhost/api/shares?token=${token}`, { method: "DELETE" }), env, { waitUntil() {}, passThroughOnException() {} });
   assert.equal(revokeResponse.status, 200);
-  const revokedReadResponse = await worker.fetch(new Request(`http://localhost/api/shares?token=${token}`), { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) }, ROADBOOK_KV: kv }, { waitUntil() {}, passThroughOnException() {} });
+  const revokedReadResponse = await worker.fetch(new Request(`http://localhost/api/shares?token=${token}`), env, { waitUntil() {}, passThroughOnException() {} });
   assert.equal(revokedReadResponse.status, 404);
 });
 
-test("serves sidebar route metrics from the Worker KV cache", async () => {
-  const workerUrl = new URL("../dist/server/index.js", import.meta.url);
-  workerUrl.searchParams.set("route-cache", `${process.pid}-${Date.now()}`);
-  const { default: worker } = await import(workerUrl.href);
-  const cachedRoute = { status: "1", info: "OK", route: { distance: 128400, duration: 7200, tolls: 54, path: [[114, 22], [110, 26], [106.5, 29.5]] } };
-  const cacheKey = "amap-route-v1:114.000000,22.000000|106.500000,29.500000|policy=0|ferry=0|waypoints=";
+test("reuses a full route for metrics and path requests without touching map keys in KV", async (t) => {
+  const { default: worker } = await import("../dist/server/index.js");
+  let upstreamCalls = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    upstreamCalls++;
+    return Response.json({ status: "1", route: { paths: [{ distance: "128400", cost: { duration: "7200", tolls: "54" },
+      steps: [{ polyline: "114,22;110,26;106.5,29.5" }] }] } });
+  });
   const kv = {
-    async get(key) { return key === cacheKey ? cachedRoute : null; },
-    async put() {},
-    async delete() {},
+    async get(key) { assert.ok(!key.startsWith("amap-")); return null; },
+    async put() { assert.fail("cache miss must not write KV"); },
   };
-  const response = await worker.fetch(
-    new Request("http://localhost/api/amap/route?origin=114,22&destination=106.5,29.5&policy=0&includePath=0"),
-    { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) }, ROADBOOK_KV: kv, AMAP_WEB_SERVICE_KEY: "test-key" },
-    { waitUntil() {}, passThroughOnException() {} },
+  const env = { ASSETS: {}, ROADBOOK_KV: kv, AMAP_WEB_SERVICE_KEY: "test-key" };
+  const request = (includePath) => worker.fetch(
+    new Request(`http://localhost/api/amap/route?origin=114,22&destination=106.5,29.5&policy=0&includePath=${includePath}`),
+    env, { waitUntil() {}, passThroughOnException() {} },
   );
+  const response = await request(0);
   assert.equal(response.status, 200);
-  assert.equal(response.headers.get("x-route-cache"), "HIT");
-  assert.deepEqual(await response.json(), { ...cachedRoute, route: { ...cachedRoute.route, path: [] } });
-
-  const pathResponse = await worker.fetch(
-    new Request("http://localhost/api/amap/route?origin=114,22&destination=106.5,29.5&policy=0&includePath=1"),
-    { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) }, ROADBOOK_KV: kv, AMAP_WEB_SERVICE_KEY: "test-key" },
-    { waitUntil() {}, passThroughOnException() {} },
-  );
-  assert.deepEqual(await pathResponse.json(), cachedRoute);
+  assert.equal(response.headers.get("x-route-cache"), "MISS");
+  const metric = { distance: 128400, duration: 7200, tolls: 54, path: [] };
+  assert.deepEqual((await response.json()).route, metric);
+  const pathResponse = await request(1);
+  assert.equal(pathResponse.headers.get("x-route-cache"), "HIT");
+  assert.deepEqual((await pathResponse.json()).route, { ...metric, path: [[114, 22], [110, 26], [106.5, 29.5]] });
+  assert.equal(upstreamCalls, 1);
 });
 
 test("share pages bypass the editor password", async () => {

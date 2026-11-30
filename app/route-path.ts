@@ -21,3 +21,35 @@ export function combineRoutePaths(paths: Array<RoutePathPoint[] | undefined>) {
   });
   return combined;
 }
+
+export function projectRoutePaths(paths: RoutePathPoint[][], markerStops: { lng: number; lat: number }[], boundaryStops = markerStops) {
+  let minLng = Infinity;
+  let maxLng = -Infinity;
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  let pointCount = 0;
+  function include(lng: number, lat: number) {
+    minLng = Math.min(minLng, lng);
+    maxLng = Math.max(maxLng, lng);
+    minLat = Math.min(minLat, lat);
+    maxLat = Math.max(maxLat, lat);
+    pointCount++;
+  }
+  for (const path of paths) for (const [lng, lat] of path) include(lng, lat);
+  for (const stop of boundaryStops) include(stop.lng, stop.lat);
+  if (pointCount < 2) return { lines: [] as string[], markers: [] as { x: number; y: number }[] };
+
+  const lngRange = Math.max(maxLng - minLng, 0.000001);
+  const latRange = Math.max(maxLat - minLat, 0.000001);
+  function project(lng: number, lat: number) {
+    return { x: 8 + ((lng - minLng) / lngRange) * 84, y: 92 - ((lat - minLat) / latRange) * 84 };
+  }
+  const lines = paths.map((path) => {
+    const step = Math.max(1, Math.ceil(path.length / 280));
+    return path.filter((_, i) => i % step === 0 || i === path.length - 1).map(([lng, lat]) => {
+      const { x, y } = project(lng, lat);
+      return `${x},${y}`;
+    }).join(" ");
+  });
+  return { lines, markers: markerStops.map(({ lng, lat }) => project(lng, lat)) };
+}

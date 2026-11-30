@@ -25,3 +25,14 @@ test("only service areas close to the highway are returned in route order", () =
   assert.deepEqual(results.map((item) => item.id), ["first", "later"]);
 });
 
+test("block pruning retains service areas across block boundaries and the date line", () => {
+  const path = Array.from({ length: 70 }, (_, i) => [179.9 + i * 0.001, 45]);
+  const results = rankRouteServiceAreas([
+    { id: "boundary", name: "出发服务区", location: "179.932,45" },
+    { id: "wrapped", name: "终点服务区", location: "-179.999,45" },
+  ], path);
+  assert.deepEqual(results.map((item) => item.id), ["boundary", "wrapped"]);
+  assert.equal(results[0].distanceToRoute, 0);
+  assert.ok(results[1].distanceToRoute < 3_000);
+});
+

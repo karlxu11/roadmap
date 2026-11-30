@@ -115,6 +115,19 @@ function normalizePoi(value: unknown) {
 export function rankRouteServiceAreas(rawPois: unknown[], highwayPath: RoutePoint[], maxDistanceToRoute = 5_000) {
   if (highwayPath.length < 2) return [] as RouteServiceArea[];
   const routeDistances = cumulativeDistances(highwayPath);
+  // Group adjacent segments, retaining both endpoints at block boundaries.
+  // Reject distant blocks before running exact projections and great-circle distances.
+  const blocks: Array<{ start: number; end: number; west: number; east: number; north: number; south: number }> = [];
+  for (let start = 0; start < highwayPath.length - 1; start += 32) {
+    const end = Math.min(start + 32, highwayPath.length - 1);
+    const points = highwayPath.slice(start, end + 1);
+    const lngs = points.map(([lng]) => lng);
+    const lats = points.map(([, lat]) => lat);
+    blocks.push({ start, end, west: Math.min(...lngs), east: Math.max(...lngs), south: Math.min(...lats), north: Math.max(...lats) });
+  }
+  const radians = Math.PI / 180;
+  const angle = maxDistanceToRoute / 6_371_000;
+  const latRange = angle / radians + 1e-8;
   const deduplicated = new Map<string, RouteServiceArea>();
   rawPois.forEach((value) => {
     const poi = normalizePoi(value);
@@ -122,11 +135,20 @@ export function rankRouteServiceAreas(rawPois: unknown[], highwayPath: RoutePoin
     const point: RoutePoint = [poi.lng, poi.lat];
     let distanceToRoute = Number.POSITIVE_INFINITY;
     let distanceFromStart = 0;
-    for (let index = 1; index < highwayPath.length; index += 1) {
-      const nearest = nearestPointOnSegment(point, highwayPath[index - 1], highwayPath[index]);
-      if (nearest.distance < distanceToRoute) {
-        distanceToRoute = nearest.distance;
-        distanceFromStart = (routeDistances[index - 1] ?? 0) + ((routeDistances[index] ?? 0) - (routeDistances[index - 1] ?? 0)) * nearest.ratio;
+    const lngRange = Math.abs(poi.lat) + latRange >= 90 ? 180
+      : Math.asin(Math.min(1, Math.sin(angle) / Math.cos(poi.lat * radians))) / radians + 1e-8;
+    for (const block of blocks) {
+      if (poi.lat + latRange < block.south || poi.lat - latRange > block.north) continue;
+      const west = poi.lng - lngRange;
+      const east = poi.lng + lngRange;
+      if ((east < block.west || west > block.east)
+        && east - 360 < block.west && west + 360 > block.east) continue;
+      for (let index = block.start + 1; index <= block.end; index += 1) {
+        const nearest = nearestPointOnSegment(point, highwayPath[index - 1], highwayPath[index]);
+        if (nearest.distance < distanceToRoute) {
+          distanceToRoute = nearest.distance;
+          distanceFromStart = routeDistances[index - 1] + (routeDistances[index] - routeDistances[index - 1]) * nearest.ratio;
+        }
       }
     }
     if (distanceToRoute > maxDistanceToRoute) return;

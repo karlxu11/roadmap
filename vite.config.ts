@@ -19,6 +19,8 @@ const localBindingConfig = {
   // the generated Wrangler config is deployed.
   keep_vars: true,
   compatibility_flags: ["nodejs_compat"],
+  durable_objects: { bindings: [{ name: "SHARE_ALIASES", class_name: "ShareAlias" }] },
+  migrations: [{ tag: "v1-share-alias", new_sqlite_classes: ["ShareAlias"] }],
   d1_databases: d1
     ? [
         {
