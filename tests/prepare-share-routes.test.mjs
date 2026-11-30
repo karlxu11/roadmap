@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { legCacheKey, mergeCachedLeg, planShareRoutes, routeCacheKey } from "../app/prepare-share-routes.ts";
-import { shareRouteCoverage } from "../app/share-routes.ts";
+import { fillMissingShareRoutes, shareRouteCoverage } from "../app/share-routes.ts";
 
 const a = { id: "a", lng: 114, lat: 22 };
 const b = { id: "b", lng: 115, lat: 23 };
@@ -53,11 +53,48 @@ test("an invalid cached segment is re-requested even when the day as a whole sta
       [legCacheKey(b, c)]: { distance: 20, duration: 10, tolls: 3, path: validBC },
     };
     const plan = planShareRoutes(days, { legs: {} }, (key) => cached[key], {});
-    assert.deepEqual(plan.paths, {});
+    assert.deepEqual(plan.paths, { [routeCacheKey([b, c])]: validBC });
     assert.deepEqual(plan.requests.map(({ key, includePath }) => [key, includePath]), [[legCacheKey(a, b), true]]);
   }
 });
 
+test("partial route geometry survives renewal on another device and only the missing segment is requested", () => {
+  const first = { distance: 12, duration: 6, tolls: 0, path: path.slice(0, 3) };
+  const second = { distance: 20, duration: 10, tolls: 3, path: path.slice(2) };
+  const base = { roadbook: { days }, legs: {} };
+  const partial = planShareRoutes(days, base, (key) => key === legCacheKey(a, b) ? first : undefined, {});
+  const retained = fillMissingShareRoutes(base, { roadbook: { days }, legs: partial.legs, paths: partial.paths });
+  assert.deepEqual(retained.paths, { [routeCacheKey([a, b])]: first.path });
+  const resumed = planShareRoutes(days, retained, () => undefined, {});
+  assert.deepEqual(resumed.requests.map(({ key, includePath }) => [key, includePath]), [[legCacheKey(b, c), true]]);
+  const completed = planShareRoutes(days, retained, (key) => key === legCacheKey(b, c) ? second : undefined, {});
+  assert.deepEqual(completed.requests, []);
+  assert.deepEqual(completed.paths[dayKey], path);
+  assert.deepEqual(shareRouteCoverage({ ...retained, ...completed }), { missingLegs: 0, missingTolls: 0, missingPaths: 0 });
+  assert.deepEqual(planShareRoutes(days, completed, () => undefined, {}).requests, []);
+});
+
+test("a missing toll reuses the archived shape and only requests metrics for its own leg", () => {
+  const legs = { a: recorded.legs.a, b: { distance: 20, duration: 10 } };
+  const plan = planShareRoutes(days, { legs, paths: { [dayKey]: path } }, () => undefined, {});
+  assert.deepEqual(plan.requests.map(({ key, includePath }) => [key, includePath]), [[legCacheKey(b, c), false]]);
+});
+
+test("matching directed legs with different stop IDs share missing fields while keeping individually recorded values", () => {
+  const otherA = { ...a, id: "return-visit" }, otherB = { ...b, id: "return-destination" };
+  const repeated = [{ stops: [otherA, otherB] }, { stops: [a, b] }, { stops: [b, a] }];
+  const legs = { a: recorded.legs.a, [otherA.id]: { duration: 9 } };
+  const paths = { [routeCacheKey([a, b])]: path.slice(0, 3), [routeCacheKey([b, a])]: path.slice(0, 3).toReversed() };
+  const plan = planShareRoutes(repeated, { legs, paths }, () => undefined, {});
+  assert.deepEqual(plan.requests.map(({ key }) => key), [legCacheKey(b, a)]);
+  assert.deepEqual(plan.legs[otherA.id], { distance: 12, duration: 9, tolls: 0 });
+  assert.deepEqual(plan.legs.a, recorded.legs.a);
+
+  const ambiguous = [{ stops: [a, c] }, { stops: [a, b] }, { stops: [otherA, otherB] }];
+  const uncertain = planShareRoutes(ambiguous, { legs: recorded.legs, paths }, () => undefined, {});
+  assert.equal(uncertain.legs[otherA.id], undefined);
+  assert.ok(uncertain.requests.some(({ key }) => key === legCacheKey(a, b)));
+});
 
 test("a later basic map response preserves the detailed geometry and toll already captured for the same key", () => {
   const detailed = { cachedAt: 100, distance: 12, duration: 5, path, tolls: 3 };

@@ -1,5 +1,5 @@
 import { combineRoutePaths, hasDrawableRoutePath, type RoutePathPoint } from "./route-path.ts";
-import { hasDetailedSharePath, isNavigableShareStop } from "./share-routes.ts";
+import { fillMissingShareRoutes, hasDetailedSharePath, isNavigableShareStop } from "./share-routes.ts";
 
 type RouteStop = { id: string; lng: number; lat: number };
 type MapMetric = { distance?: number; duration?: number; tolls?: number };
@@ -38,39 +38,43 @@ export function planShareRoutes<T extends RouteStop>(
   days: { stops: T[] }[], recorded: SnapshotRoutes, readLeg: (key: string) => CachedRoute | undefined,
   cachedPaths: Record<string, RoutePathPoint[]>,
 ) {
-  const legs = { ...recorded.legs };
-  const paths = { ...recorded.paths };
+  const snapshot = { ...recorded, roadbook: { days } };
+  const reusable = Object.keys(recorded.legs).length ? fillMissingShareRoutes(snapshot, snapshot) : recorded;
+  const legs = { ...reusable.legs };
+  const paths = { ...reusable.paths };
   const requests = new Map<string, { from: T; to: T; key: string; includePath: boolean }>();
   for (const { stops } of days) {
     if (stops.length < 2) continue;
     const navigableDay = stops.every(isNavigableShareStop);
     const dayKey = navigableDay ? routeCacheKey(stops) : "";
     let dayPath = paths[dayKey];
+    const segments = stops.slice(0, -1).map((from, index) => {
+      const to = stops[index + 1];
+      if (!isNavigableShareStop(from) || !isNavigableShareStop(to)) return undefined;
+      const key = legCacheKey(from, to), pathKey = routeCacheKey([from, to]);
+      const cached = readLeg(key);
+      const path = [paths[pathKey], cachedPaths[pathKey], cached?.path]
+        .find((candidate) => hasDetailedSharePath(candidate, [from, to]));
+      return { from, to, key, pathKey, cached, path };
+    }).filter((segment) => segment !== undefined);
     if (navigableDay && !hasDetailedSharePath(dayPath, stops)) {
       const cached = cachedPaths[dayKey];
-      dayPath = hasDetailedSharePath(cached, stops) ? cached : sampleRoutePath(combineRoutePaths(
-        stops.slice(0, -1).map((stop, index) => {
-          const to = stops[index + 1];
-          const segment = readLeg(legCacheKey(stop, to))?.path;
-          return hasDetailedSharePath(segment, [stop, to]) ? segment : undefined;
-        }),
-      ));
+      dayPath = hasDetailedSharePath(cached, stops) ? cached : sampleRoutePath(combineRoutePaths(segments.map(({ path }) => path)));
     }
     const hasDayPath = navigableDay && hasDetailedSharePath(dayPath, stops);
     if (hasDayPath) paths[dayKey] = dayPath;
-    for (let i = 1; i < stops.length; i++) {
-      const from = stops[i - 1], to = stops[i];
-      if (!isNavigableShareStop(from) || !isNavigableShareStop(to)) continue;
-      const key = legCacheKey(from, to);
-      const prior = recorded.legs[from.id];
-      const cached = readLeg(key);
+    for (const { from, to, key, pathKey, cached, path } of segments) {
+      // On a partial day, retain successful segments so the next renewal can
+      // continue from Cloudflare even when the device cache is empty.
+      if (!hasDayPath && path) paths[pathKey] = sampleRoutePath(path);
+      const prior = reusable.legs[from.id];
       const distance = usable(prior?.distance) ? prior.distance : cached?.distance;
       const duration = usable(prior?.duration) ? prior.duration : cached?.duration;
       const tolls = usable(prior?.tolls) ? prior.tolls : cached?.tolls;
       if (usable(distance) || usable(duration) || usable(tolls)) {
         legs[from.id] = { ...prior, distance, duration, tolls: usable(tolls) ? tolls : undefined };
       }
-      const includePath = navigableDay && !hasDayPath && !hasDetailedSharePath(cached?.path, [from, to]);
+      const includePath = navigableDay && !hasDayPath && !path;
       // null records a provider response that explicitly had no toll data.
       if (includePath || !usable(distance) || !usable(duration) || (!usable(tolls) && cached?.tolls !== null)) {
         requests.set(key, { from, to, key, includePath: includePath || !!requests.get(key)?.includePath });

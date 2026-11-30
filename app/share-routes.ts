@@ -3,7 +3,7 @@ type Coordinates = Pick<ShareStop, "lng" | "lat">;
 type SnapshotMap = { roadbook: { days: unknown[] }; legs: object; paths?: object };
 type Metric = { distance?: number; duration?: number; tolls?: number };
 type DayRoutes = { stops: ShareStop[]; key: string };
-type RouteLeg = { id: string; key: string };
+type RouteLeg = { id: string; key: string; stops: ShareStop[]; dayKey?: string };
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
@@ -44,16 +44,17 @@ function itinerary(snapshot: SnapshotMap) {
   for (const day of snapshot.roadbook.days) {
     const stops = record(day)?.stops;
     if (!Array.isArray(stops) || stops.length < 2) continue;
-    if (stops.every(isNavigableShareStop)) days.push({ stops, key: stops.map(coordinates).join("|") });
+    const dayKey = stops.every(isNavigableShareStop) ? stops.map(coordinates).join("|") : undefined;
+    if (dayKey) days.push({ stops, key: dayKey });
     for (let i = 1; i < stops.length; i++) {
       const from = stops[i - 1], to = stops[i];
       if (!isNavigableShareStop(from) || !isNavigableShareStop(to)) continue;
-      const key = coordinates(from) + ">" + coordinates(to);
+      const key = coordinates(from) + "|" + coordinates(to);
       // Snapshots key metrics by the starting stop ID. An ambiguous ID cannot
       // safely donate its metric to either destination.
       const previous = destinations.get(from.id);
       destinations.set(from.id, previous === undefined || previous === key ? key : null);
-      legs.push({ id: from.id, key });
+      legs.push({ id: from.id, key, stops: [from, to], dayKey });
     }
   }
   return { legs, days, destinations };
@@ -85,7 +86,7 @@ export function shareRouteCoverage(snapshot: SnapshotMap) {
 // The itinerary and existing recorded values always come from the target.
 // A saved stop ID by itself does not identify the route to the next stop.
 export function fillMissingShareRoutes<T extends SnapshotMap>(target: T, donor: SnapshotMap): T {
-  const from = itinerary(donor), to = itinerary(target);
+  const from = itinerary(donor), to = target === donor ? from : itinerary(target);
   const byCoordinates = new Map<string, Metric>();
   const originals = record(donor.legs);
   for (const leg of from.legs) {
@@ -97,7 +98,8 @@ export function fillMissingShareRoutes<T extends SnapshotMap>(target: T, donor: 
       tolls: existing?.tolls ?? value.tolls,
     });
   }
-  const routes = new Map(from.days.map((day) => [day.key, record(donor.paths)?.[day.key]]));
+  const donorPaths = record(donor.paths);
+  const donorKeys = new Set([...from.days, ...from.legs].map(({ key }) => key));
   const metrics = record(target.legs), targetPaths = record(target.paths);
   const addedMetrics = new Map<string, object>(), addedPaths = new Map<string, [number, number][]>();
   for (const leg of to.legs) {
@@ -107,9 +109,16 @@ export function fillMissingShareRoutes<T extends SnapshotMap>(target: T, donor: 
     const additions = Object.entries(source).filter(([name, value]) => number(value) && !number(original?.[name]));
     if (additions.length) addedMetrics.set(leg.id, { ...original, ...Object.fromEntries(additions) });
   }
-  for (const day of to.days) {
-    const path = routes.get(day.key);
-    if (!hasDetailedSharePath(targetPaths?.[day.key], day.stops) && hasDetailedSharePath(path, day.stops)) addedPaths.set(day.key, path);
+  function reusePath(key: string, stops: ShareStop[]) {
+    if (hasDetailedSharePath(targetPaths?.[key], stops)) return true;
+    const path = donorKeys.has(key) ? donorPaths?.[key] : undefined;
+    if (!hasDetailedSharePath(path, stops)) return false;
+    addedPaths.set(key, path);
+    return true;
+  }
+  const completeDays = new Set(to.days.filter(({ key, stops }) => reusePath(key, stops)).map(({ key }) => key));
+  for (const leg of to.legs) {
+    if (!leg.dayKey || !completeDays.has(leg.dayKey)) reusePath(leg.key, leg.stops);
   }
   if (!addedMetrics.size && !addedPaths.size) return target;
   return {

@@ -166,4 +166,8 @@ test("share pages bypass the editor password", async () => {
     method: "POST", body: JSON.stringify({ duration: "1y", snapshot }),
   }), env, { waitUntil() {}, passThroughOnException() {} });
   assert.equal(renewal.status, 401);
+  const retention = await worker.fetch(new Request("http://localhost/api/shares?token=historic-share-123456&retainRoutes=1", {
+    method: "PATCH",
+  }), env, { waitUntil() {}, passThroughOnException() {} });
+  assert.equal(retention.status, 401);
 });

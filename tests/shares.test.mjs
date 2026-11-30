@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { manageShares, readPublicShare, revokeUserShares } from "../worker/shares.ts";
+import { manageShares, readPublicShare, revokeUserShares, sharePageAvailable } from "../worker/shares.ts";
+import { planShareRoutes, routeCacheKey } from "../app/prepare-share-routes.ts";
 
 import { createAliasNamespace } from "./helpers/share-aliases.mjs";
 
@@ -69,7 +70,7 @@ test("parallel creates and saves keep each user's links independent and write on
   assert.equal((await readPublicShare(kv, left.token)).status, 200);
 });
 
-test("a late save after revocation cannot reopen either URL, and alias remains reserved", async () => {
+test("an in-flight save cannot leave private data after revocation or reopen the alias", { timeout: 5000 }, async () => {
   const { call, kv, aliases } = setup();
   const { token } = await (await call("owner", "POST", "", { alias: "trip-1", snapshot: trip("id", "first") })).json();
   const realPut = kv.put;
@@ -83,9 +84,12 @@ test("a late save after revocation cannot reopen either URL, and alias remains r
   };
   const oldSave = call("owner", "PUT", token, trip("id", "late"));
   await startedWrite;
-  await call("owner", "DELETE", token);
+  const deletion = call("owner", "DELETE", token);
+  await new Promise((resolve) => setImmediate(resolve));
   release();
-  await oldSave;
+  const [, revoked] = await Promise.all([oldSave, deletion]);
+  assert.equal(revoked.status, 200);
+  assert.equal(await kv.get("roadbook-share-content:owner:" + token), null);
   for (const reference of [token, "trip-1"]) assert.equal((await readPublicShare(kv, reference, aliases)).status, 404);
   assert.deepEqual((await (await call("owner", "GET")).json()).links, []);
   assert.equal((await call("owner", "POST", "", { alias: "trip-1", snapshot: trip("id", "again") })).status, 409);
@@ -254,7 +258,8 @@ test("management history distinguishes renewed, expired, missing permanent and r
   assert.deepEqual(lists, ["roadbook-share-content:u_admin:"]);
   assert.deepEqual((await list("u_admin", { roadbookId: "shared-trip" })).map((link) => link.alias), ["renewed"]);
   assert.ok((await call("u_admin", "PUT", renewed.token, trip("copy", "我的副本"), { relink: "1" })).ok);
-  assert.equal(rows.get("roadbook-share-content:u_admin:" + renewed.token).expiration, renewedUntil);
+  assert.equal(rows.get("roadbook-share-content:u_admin:" + renewed.token).expiration, undefined);
+  assert.equal(rows.get("roadbook-share:" + renewed.token).expiration, renewedUntil);
   await kv.delete("roadbook-share:" + renewed.token);
   await kv.delete("roadbook-share-content:u_admin:" + renewed.token);
   const rebound = (await list("u_admin", { history: "1" })).find((link) => link.alias === "renewed");
@@ -283,7 +288,7 @@ test("partial access directory pages continue or check the exact remaining legac
   assert.deepEqual(history.filter((link) => link.unavailable).map((link) => link.alias), ["a"]);
 });
 
-test("expired new publications retain only their last explicit binding and can be removed by their owner", async () => {
+test("pre-retention shares whose snapshot is gone keep their last explicit binding and can be removed by their owner", async () => {
   const { kv, rows, list, call, writes } = setup();
   const { token } = await (await call("alice", "POST", "", { alias: "history-alias", snapshot: trip("source", "Title") })).json();
   const receiptKey = "roadbook-share-history:alice:" + token;
@@ -381,12 +386,14 @@ for (const [duration, start, end] of [
   });
 }
 
-test("a new share can be renewed after KV expiry; retrying from an old tab never adds a second term", async (t) => {
+test("a pre-upgrade share can use its source after KV expiry; retries never add a second term", async (t) => {
   const initial = Date.parse("2027-06-01T12:00:00Z");
   t.mock.timers.enable({ apis: ["Date"], now: initial });
-  const { kv, call, renew, aliases } = setup();
+  const { kv, call, renew, aliases, rows } = setup();
   const saved = trip("source", "起初版本");
   const { token, alias } = await (await call("owner", "POST", "", { alias: "retained", snapshot: saved })).json();
+  // Before retention, both keys expired together.
+  rows.get("roadbook-share-content:owner:" + token).expiration = rows.get("roadbook-share:" + token).expiration;
   const fallback = trip("source", "当前原稿");
   const body = { duration: "30d", snapshot: fallback };
   assert.equal((await renew("owner", token, body)).status, 409);
@@ -405,8 +412,7 @@ test("a new share can be renewed after KV expiry; retrying from an old tab never
   const copy = trip("imported-copy", "独立编辑的副本");
   assert.ok((await call("owner", "PUT", token, copy, { relink: "1" })).ok);
   t.mock.timers.setTime(Date.parse(link.expiresAt) + 86400000);
-  assert.equal((await renew("owner", token, body)).status, 409);
-  const renewedCopy = await renew("owner", token, { duration: "6m", snapshot: copy });
+  const renewedCopy = await renew("owner", token, { duration: "6m", prepareRoutes: true });
   assert.equal(renewedCopy.status, 200);
   assert.deepEqual((await (await readPublicShare(kv, alias, aliases)).json()).snapshot, copy);
 });
@@ -523,7 +529,7 @@ test("an overlapping renewal and removal leave both the original token and alias
   assert.equal((await renew("u_admin", old.token, body)).status, 404);
 });
 
-test("a save started before expiry cannot replace the renewed snapshot or shorten its lifetime", { timeout: 5000 }, async (t) => {
+test("a renewal following an in-flight save retains its last committed snapshot for the new term", { timeout: 5000 }, async (t) => {
   const initial = Date.parse("2028-01-03T12:00:00Z");
   t.mock.timers.enable({ apis: ["Date"], now: initial });
   const { kv, call, renew, aliases, list } = setup();
@@ -541,23 +547,20 @@ test("a save started before expiry cannot replace the renewed snapshot or shorte
   const saving = call("owner", "PUT", token, oldDraft);
   await writing.promise;
   t.mock.timers.setTime(initial + 31 * 86400000);
-  let renewal;
-  try {
-    renewal = await renew("owner", token, { duration: "1y", snapshot: renewedSnapshot });
-  } finally {
-    resume.resolve();
-    await saving;
-  }
+  const renewing = renew("owner", token, { duration: "1y", snapshot: renewedSnapshot });
+  await new Promise((resolve) => setImmediate(resolve));
+  resume.resolve();
+  const [save, renewal] = await Promise.all([saving, renewing]);
+  assert.equal(save.status, 200);
   assert.equal(renewal.status, 200);
   const { link } = await renewal.json();
-  // Give the old generation a chance to expire, including KV's 60 second TTL floor.
   t.mock.timers.setTime(Date.now() + 86400000);
   for (const ref of [token, alias]) {
-    assert.deepEqual((await (await readPublicShare(kv, ref, aliases)).json()).snapshot, renewedSnapshot);
+    assert.deepEqual((await (await readPublicShare(kv, ref, aliases)).json()).snapshot, oldDraft);
   }
   const [listed] = await list("owner", { roadbookId: "trip" });
   assert.equal(listed.expiresAt, link.expiresAt);
-  assert.equal(listed.roadbookTitle, renewedSnapshot.roadbook.title);
+  assert.equal(listed.roadbookTitle, oldDraft.roadbook.title);
 });
 
 function mapFixture(title, ids = ["from", "to"]) {
@@ -566,6 +569,173 @@ function mapFixture(title, ids = ["from", "to"]) {
   return { ...trip("trip", title), roadbook: { id: "trip", title, days: [{ stops }] },
     legs: { [ids[0]]: { distance: 600, duration: 120, tolls: 0 } }, paths: { [key]: [[114, 23], [110, 26], [106, 30]] } };
 }
+
+test("expiry closes the page and API while the owner can renew the exact retained map for successive terms", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2028-02-10T08:00:00.123Z") });
+  const { kv, rows, list, call, renew, aliases } = setup();
+  const snapshot = mapFixture("私有保存的路线");
+  const { token, alias } = await (await call("alice", "POST", "", { snapshot, alias: "saved-map" })).json();
+  const publicKey = "roadbook-share:" + token;
+  const contentPrefix = "roadbook-share-content:alice:" + token;
+  const savedMaps = () => [...rows].filter(([key, value]) => key.startsWith(contentPrefix) && JSON.parse(value.value)?.roadbook);
+  let [link] = await list("alice");
+  for (const duration of ["30d", "1y"]) {
+    assert.equal(savedMaps().length, 1);
+    assert.equal(savedMaps()[0][1].expiration, undefined);
+    assert.equal(rows.get(publicKey).expiration, Math.ceil(Date.parse(link.expiresAt) / 1000));
+    t.mock.timers.setTime(Date.parse(link.expiresAt));
+    for (const reference of [token, alias]) {
+      assert.equal(await sharePageAvailable(reference, kv, aliases), false);
+      const denied = await readPublicShare(kv, reference, aliases);
+      assert.equal(denied.status, 404);
+      assert.equal((await denied.json()).snapshot, undefined);
+    }
+    assert.deepEqual(await list("alice"), []);
+    const [expired] = await list("alice", { history: "1" });
+    assert.equal(expired.token, token);
+    assert.equal(expired.expiresAt, link.expiresAt);
+    assert.ok(!expired.permanent);
+    // Allow even the extra sub-second from rounding KV expiry to elapse.
+    t.mock.timers.setTime(Date.now() + 86400000);
+    assert.equal(await kv.get(publicKey), null);
+    assert.deepEqual(await kv.get(savedMaps()[0][0], "json"), snapshot);
+    const term = { duration, prepareRoutes: true };
+    const foreign = await renew("bob", token, term);
+    assert.equal(foreign.status, 404);
+    assert.equal((await foreign.json()).snapshot, undefined);
+    const renewed = await renew("alice", token, term);
+    assert.equal(renewed.status, 200);
+    const result = await renewed.json();
+    assert.deepEqual(result.coverage, { missingLegs: 0, missingPaths: 0, missingTolls: 0 });
+    link = result.link;
+    assert.equal(link.token, token);
+    assert.equal(link.alias, alias);
+    for (const reference of [token, alias]) {
+      assert.equal(await sharePageAvailable(reference, kv, aliases), true);
+      assert.deepEqual((await (await readPublicShare(kv, reference, aliases)).json()).snapshot, snapshot);
+    }
+  }
+  assert.equal(savedMaps().length, 1);
+  t.mock.timers.setTime(Date.parse(link.expiresAt) + 1000);
+  assert.equal((await call("alice", "DELETE", token)).status, 200);
+  assert.equal(savedMaps().length, 0);
+  assert.equal((await renew("alice", token, { duration: "30d" })).status, 404);
+});
+
+test("after natural expiry a fresh browser needs to request only the missing route in the retained map", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2028-03-01T08:00:00Z") });
+  const { kv, call, renew, aliases } = setup();
+  const saved = mapFixture("两段行程");
+  const stops = saved.roadbook.days[0].stops;
+  stops.push({ id: "next", lng: 104, lat: 31 });
+  saved.paths = { [routeCacheKey(stops)]: [[114, 23], [110, 26], [106, 30], [105, 30.2], [104, 31]] };
+  const { token, alias } = await (await call("alice", "POST", "", { snapshot: saved, alias: "one-gap" })).json();
+  t.mock.timers.setTime(Date.now() + 31 * 86400000);
+  const term = { duration: "3m", prepareRoutes: true };
+  const preflight = await renew("alice", token, term);
+  assert.equal(preflight.status, 409);
+  const { snapshot, coverage, error } = await preflight.json();
+  assert.equal(error, "share_routes_incomplete");
+  assert.deepEqual(coverage, { missingLegs: 1, missingPaths: 0, missingTolls: 1 });
+  assert.deepEqual(snapshot, saved);
+  const plan = planShareRoutes(snapshot.roadbook.days, snapshot, () => undefined, {});
+  assert.deepEqual(plan.requests.map(({ from, to, includePath }) => [from.id, to.id, includePath]), [["to", "next", false]]);
+  assert.equal(await sharePageAvailable(alias, kv, aliases), false);
+  const missing = { distance: 290, duration: 80, tolls: 3 };
+  const completed = { ...snapshot, legs: { ...plan.legs, to: missing }, paths: plan.paths };
+  assert.equal((await renew("alice", token, { ...term, snapshot: completed })).status, 200);
+  assert.deepEqual((await (await readPublicShare(kv, alias, aliases)).json()).snapshot, completed);
+});
+
+test("account deletion erases its expired retained routes while other owners can still renew theirs", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2028-03-01T08:00:00Z") });
+  const { kv, rows, call, renew, aliases } = setup();
+  const snapshot = mapFixture("私有路线");
+  const publish = async (owner, alias) => (await (await call(owner, "POST", "", { alias, snapshot })).json()).token;
+  const alice = await publish("alice", "alice-map"), bob = await publish("bob", "bob-map");
+  t.mock.timers.setTime(Date.now() + 31 * 86400000);
+  await revokeUserShares(kv, "alice", aliases);
+  assert.ok([...rows].filter(([key]) => key.includes(alice)).every(([, row]) => !JSON.parse(row.value)?.roadbook));
+  const term = { duration: "3m", prepareRoutes: true };
+  assert.equal((await renew("alice", alice, term)).status, 404);
+  assert.equal((await renew("bob", bob, term)).status, 200);
+  assert.deepEqual((await (await readPublicShare(kv, "bob-map", aliases)).json()).snapshot, snapshot);
+});
+
+test("retention upgrades an existing expiring snapshot once without modifying access or the published itinerary", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2028-03-01T08:00:00Z") });
+  const { kv, rows, call, renew, writes, aliases } = setup();
+  const saved = mapFixture("之前发布的地图");
+  const { token, alias } = await (await call("alice", "POST", "", { alias: "old-storage", snapshot: saved })).json();
+  const contentKey = "roadbook-share-content:alice:" + token;
+  const access = structuredClone(rows.get("roadbook-share:" + token));
+  const history = structuredClone(rows.get("roadbook-share-history:alice:" + token));
+  rows.get(contentKey).expiration = access.expiration;
+  const retain = (owner) => call(owner, "PATCH", token, undefined, { retainRoutes: "1" });
+  writes.length = 0;
+  assert.equal((await retain("bob")).status, 404);
+  assert.deepEqual(writes, []);
+  const first = await retain("alice");
+  assert.equal(first.status, 200);
+  assert.equal((await first.json()).changed, true);
+  assert.equal(rows.get(contentKey).expiration, undefined);
+  assert.deepEqual(await kv.get(contentKey, "json"), saved);
+  assert.deepEqual(rows.get("roadbook-share:" + token), access);
+  assert.deepEqual(rows.get("roadbook-share-history:alice:" + token), history);
+  writes.length = 0;
+  assert.equal((await (await retain("alice")).json()).changed, false);
+  assert.deepEqual(writes, []);
+  t.mock.timers.setTime(access.expiration * 1000 + 1);
+  assert.equal(await sharePageAvailable(alias, kv, aliases), false);
+  assert.equal((await renew("alice", token, { duration: "3m", prepareRoutes: true })).status, 200);
+  assert.deepEqual((await (await readPublicShare(kv, alias, aliases)).json()).snapshot, saved);
+});
+
+test("retention migrates an already-renewed link using its latest generation and keeps its public expiry", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2028-03-01T08:00:00Z") });
+  const { kv, rows, call, renew, aliases } = setup();
+  const old = expiredLegacy({ ownerId: "alice" }), saved = mapFixture("已经续期的路线");
+  await kv.put("roadbook-shares:index", JSON.stringify([old]));
+  const { link } = await (await renew("alice", old.token, { duration: "6m", snapshot: saved })).json();
+  const key = "roadbook-share-content:alice:" + old.token + ":r" + link.renewal.at;
+  const access = structuredClone(rows.get("roadbook-share:" + old.token));
+  rows.get(key).expiration = access.expiration;
+  const response = await call("alice", "PATCH", old.token, undefined, { retainRoutes: "1" });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).changed, true);
+  assert.equal(rows.get(key).expiration, undefined);
+  assert.deepEqual(rows.get("roadbook-share:" + old.token), access);
+  t.mock.timers.setTime(Date.parse(link.expiresAt) + 1000);
+  assert.equal((await readPublicShare(kv, old.alias, aliases)).status, 404);
+  assert.equal((await renew("alice", old.token, { duration: "1y", prepareRoutes: true })).status, 200);
+  assert.deepEqual((await (await readPublicShare(kv, old.alias, aliases)).json()).snapshot, saved);
+});
+
+test("retention copies legacy raw data privately while preserving the original access expiry", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2028-03-01T08:00:00Z") });
+  const { kv, rows, call, renew, aliases } = setup();
+  const old = expiredLegacy({ ownerId: "alice" });
+  const unavailable = expiredLegacy({ token: "legacy-already-gone", alias: "过期记录", ownerId: "alice" });
+  const snapshot = mapFixture("历史原图");
+  const expiry = Math.floor(Date.now() / 1000) + 86400;
+  await kv.put("roadbook-shares:index", JSON.stringify([old, unavailable]));
+  const access = "roadbook-share:" + old.token;
+  await kv.put(access, JSON.stringify(snapshot), { expiration: expiry });
+  const original = structuredClone(rows.get(access));
+  const retain = (token) => call("alice", "PATCH", token, undefined, { retainRoutes: "1" });
+  const result = await retain(old.token);
+  assert.equal(result.status, 200);
+  assert.equal((await result.json()).changed, true);
+  assert.deepEqual(rows.get(access), original);
+  const missing = await retain(unavailable.token);
+  assert.equal(missing.status, 409);
+  assert.equal((await missing.json()).error, "share_source_missing");
+  t.mock.timers.setTime(expiry * 1000);
+  assert.equal(await sharePageAvailable(old.alias, kv, aliases), false);
+  assert.equal((await readPublicShare(kv, old.token, aliases)).status, 404);
+  assert.equal((await renew("alice", old.token, { duration: "30d", prepareRoutes: true })).status, 200);
+  assert.deepEqual((await (await readPublicShare(kv, old.alias, aliases)).json()).snapshot, snapshot);
+});
 
 test("renewal preflights incomplete maps and fills the historical itinerary from the matching route only", async () => {
   const { kv, aliases, renew, writes } = setup();

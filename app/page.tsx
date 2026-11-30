@@ -1834,14 +1834,14 @@ export default function Home() {
         let base = payload.snapshot;
         if (payload.error === "share_source_missing") {
           const source = roadbooks.find((book) => book.id === link.roadbookId);
-          if (!source) return "云端快照已清除，请恢复对应的原路书后再续期。";
+          if (!source) return "找不到这条分享的云端快照，请恢复对应的原路书后再续期。";
           base = { version: 1, roadbook: source, legs: {}, createdAt: new Date().toISOString() };
         }
         if (!base) return "未能读取原分享快照，请刷新后重试。";
         const prepared = await prepareSnapshotRoutes(base);
         if (!prepared) return "账号已切换，请重新打开分享管理。";
         const coverage = shareRouteCoverage(prepared);
-        if (coverage.missingLegs || coverage.missingPaths) {
+        if (coverage.missingLegs || coverage.missingPaths || coverage.missingTolls) {
           return {
             token: link.token, scope: storageScope, snapshot: prepared,
             message: `尚缺${missingMapData(coverage)}。可以检查地图配置后重试，或选择用现有地图续期；访客将看到这些缺项。`,
@@ -1924,7 +1924,7 @@ export default function Home() {
       const next = loadLocalShareLinks(storageScope).filter((item) => item.token !== link.token);
       saveLocalShareLinks(next, storageScope);
       setShareLinks(next);
-      flash(shareAvailability(link, Date.now()) === "available" ? "分享链接已失效" : "已移除分享记录");
+      flash("已删除这条分享及其云端快照");
     } catch {
       flash("操作失败，请稍后重试");
     }
@@ -2568,8 +2568,7 @@ export default function Home() {
     const cache = routeCacheRef.current;
     const scope = storageScope;
     const current = () => cache === routeCacheRef.current && scope === storageScopeRef.current;
-    const recorded = fillMissingShareRoutes(snapshot, snapshot);
-    const initial = routesFromCache(recorded, cache);
+    const initial = routesFromCache(snapshot, cache);
     if (initial.requests.length) {
       let serviceUnavailable = false;
       await mapWithConcurrency(initial.requests, ROUTE_REQUEST_CONCURRENCY, async ({ from, to, key, includePath }) => {
@@ -2586,7 +2585,7 @@ export default function Home() {
       setRouteCacheVersion((version) => version + 1);
     }
     if (!current()) return null;
-    const { legs, paths } = initial.requests.length ? routesFromCache(recorded, cache) : initial;
+    const { legs, paths } = initial.requests.length ? routesFromCache(snapshot, cache) : initial;
     return { ...snapshot, legs, paths };
   }
 
@@ -3094,7 +3093,7 @@ function ShareManagerModal({ links, editableRoadbooks, loadState, importingShare
           <button type="button" className="modal-close" onClick={onClose}>×</button>
         </div>
       </div>
-      <p className="share-manager-lead">这里列出已发出的分享记录。云端链接默认有效期为 30 天，有效的分享快照可以导入为独立的可编辑路书。</p>
+      <p className="share-manager-lead">云端链接默认有效期为 30 天。到期后访客无法打开链接，已保存的路线仍保留在 Cloudflare，供下次续期使用。</p>
       {links.length > 0 && loadState !== "ready" && <p className="share-manager-lead" role="status">
         {loadState === "loading" ? "正在读取云端记录，暂时显示本机缓存。" : "未能读取云端记录，当前仅显示本机缓存。可以点右上角刷新重试。"}
       </p>}
@@ -3132,7 +3131,7 @@ function ShareManagerModal({ links, editableRoadbooks, loadState, importingShare
               }}>续期</button>}
               {available && link.storage === "cloud" && link.renewal && <button type="button" disabled={isRenewing || isImporting || loadState !== "ready"} onClick={() => onRepair(link)}>{repairingShareToken === link.token ? "补全中…" : "补全地图"}</button>}
               {available && <button type="button" onClick={() => onCopy(link)}>复制</button>}
-              <button className={link.storage === "cloud" && available ? "danger" : "muted"} type="button" disabled={isRenewing} onClick={() => onRevoke(link)}>{link.storage === "cloud" && available ? "失效" : "移除"}</button>
+              <button className={link.storage === "cloud" ? "danger" : "muted"} type="button" title={link.storage === "cloud" ? "删除这条分享和保存在云端的地图快照" : undefined} disabled={isRenewing} onClick={() => onRevoke(link)}>{link.storage === "cloud" ? "删除分享" : "移除"}</button>
             </div>
             {selectingRenewal && <form className="share-renewal" onSubmit={async (event) => {
               event.preventDefault();
@@ -3146,9 +3145,9 @@ function ShareManagerModal({ links, editableRoadbooks, loadState, importingShare
                   {label}
                 </label>)}
               </fieldset>
-              <p>续期时会补齐可导航路段的里程、时间和轨迹，原链接可以继续使用。{renewalSource
-                ? `若快照已清除，将分享《${renewalSource.title}》在本机的当前版本，含尚未同步的编辑。`
-                : "当前库中没有对应的原路书，只有云端仍保留快照时才能续期。"}</p>
+              <p>续期后原链接恢复访问。已有的里程、驾驶时间、高速费和轨迹会直接复用，只有缺少数据的路段才会向高德补算。{renewalSource
+                ? `如果旧版分享的快照已被清除，将使用本机的《${renewalSource.title}》，包含尚未同步的编辑。`
+                : "如果旧版分享的快照已被清除，需要先恢复对应的原路书。"}</p>
               {renewalError && <p className="share-renewal-error" role="alert">{renewalError}</p>}
               <div className="share-link-actions">
                 <button type="button" disabled={isRenewing} onClick={() => setRenewalToken(null)}>取消</button>
