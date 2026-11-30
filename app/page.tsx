@@ -9,6 +9,7 @@ import { resolveHydratedRoadbooks, resolveSuccessfulSaveDuringBaselineMigration,
 import { failedRoute, nextRouteRetry, restoreRouteRetry, routeCanRun, type RouteRetry } from "./route-retry";
 import { combineRoutePaths, hasDrawableRoutePath, normalizeRoutePath, projectRoutePaths } from "./route-path";
 import { inlineShareUrl, publishShare } from "./share-url";
+import { shareAvailability, shareManagementRows, type ShareLink } from "./share-management";
 import { normalizedStayMinutes } from "./stay-time";
 import { collectPrintLegs, preparePrintMetrics, readPrintMetrics, type PrintMetric } from "./print-metrics";
 
@@ -45,6 +46,7 @@ type Roadbook = {
   days: DayPlan[];
 };
 type PrintPayload = { roadbook: Roadbook; metrics: Record<string, PrintMetric> };
+type ShareHistoryState = "loading" | "ready" | "error";
 
 type SharedLegMetric = { distance?: number; duration?: number; tolls?: number };
 type SharedSnapshot = {
@@ -53,17 +55,6 @@ type SharedSnapshot = {
   legs: Record<string, SharedLegMetric>;
   paths?: Record<string, Array<[number, number]>>;
   createdAt: string;
-};
-type ShareLink = {
-  token?: string;
-  alias?: string;
-  url: string;
-  roadbookId: string;
-  roadbookTitle: string;
-  createdAt: string;
-  expiresAt: string;
-  permanent?: boolean;
-  storage: "cloud" | "browser";
 };
 
 type SearchLocation = { lng?: number; lat?: number; getLng?: () => number; getLat?: () => number };
@@ -769,12 +760,6 @@ function makeImportedRoadbook(source: Roadbook, title: string): Roadbook {
   };
 }
 
-function shareHasIndependentSource(link: ShareLink, links: ShareLink[], editableRoadbooks: Roadbook[]) {
-  if (!editableRoadbooks.some((roadbook) => roadbook.id === link.roadbookId)) return false;
-  // 多条历史分享若仍指向同一条路书，编辑其中一条会互相覆盖，不算独立可编辑。
-  return links.filter((item) => item.roadbookId === link.roadbookId).length === 1;
-}
-
 async function fetchShareSnapshot(link: ShareLink) {
   if (link.token && (link.storage === "cloud" || isCloudShareReference(link.token))) {
     const response = await fetch(`/api/shares?token=${encodeURIComponent(link.token)}`, { headers: { Accept: "application/json" }, cache: "no-store" });
@@ -1003,7 +988,8 @@ export default function Home() {
   const [showCopyRoadbook, setShowCopyRoadbook] = useState(false);
   const [showShareManager, setShowShareManager] = useState(false);
   const [shareLinks, setShareLinks] = useState<ShareLink[]>([]);
-  const [isLoadingShareLinks, setIsLoadingShareLinks] = useState(false);
+  const [shareHistoryState, setShareHistoryState] = useState<ShareHistoryState>("ready");
+  const shareHistoryRequest = useRef(0);
   const [importingShareKey, setImportingShareKey] = useState<string | null>(null);
   const [showCumulativeTolls, setShowCumulativeTolls] = useState(false);
   const [editorMapMode, setEditorMapMode] = useState<"overview" | "day">("day");
@@ -1789,22 +1775,25 @@ export default function Home() {
   }
 
   async function refreshShareLinks() {
-    setIsLoadingShareLinks(true);
+    const requestId = ++shareHistoryRequest.current;
+    const isCurrent = () => requestId === shareHistoryRequest.current && storageScopeRef.current === storageScope;
+    setShareHistoryState("loading");
     const localLinks = loadLocalShareLinks(storageScope);
     setShareLinks(localLinks);
     try {
-      const response = await fetch("/api/shares", { headers: { Accept: "application/json" }, cache: "no-store" });
-      if (!response.ok) return;
+      const response = await fetch("/api/shares?history=1", { headers: { Accept: "application/json" }, cache: "no-store" });
+      if (!response.ok) throw new Error("share_history_unavailable");
       const payload = await response.json() as { links?: Array<Omit<ShareLink, "url" | "storage"> & { token: string }> };
-      const cloudLinks: ShareLink[] = (payload.links ?? []).map((link) => ({ ...link, url: shareUrlForReference(link.alias ?? link.token), storage: "cloud" }));
+      if (!Array.isArray(payload.links)) throw new Error("invalid_share_history");
+      if (!isCurrent()) return;
+      const cloudLinks: ShareLink[] = payload.links.map((link) => ({ ...link, url: shareUrlForReference(link.alias ?? link.token), storage: "cloud" }));
       const browserLinks = localLinks.filter((link) => link.storage === "browser");
       const next = [...cloudLinks, ...browserLinks.filter((link) => !cloudLinks.some((cloudLink) => cloudLink.token === link.token))];
       saveLocalShareLinks(next, storageScope);
       setShareLinks(next);
+      setShareHistoryState("ready");
     } catch {
-      // The local cache still makes link management useful during local development without KV.
-    } finally {
-      setIsLoadingShareLinks(false);
+      if (isCurrent()) setShareHistoryState("error");
     }
   }
 
@@ -1836,9 +1825,9 @@ export default function Home() {
       const next = loadLocalShareLinks(storageScope).filter((item) => item.token !== link.token);
       saveLocalShareLinks(next, storageScope);
       setShareLinks(next);
-      flash("分享链接已失效");
+      flash(shareAvailability(link, Date.now()) === "available" ? "分享链接已失效" : "已移除分享记录");
     } catch {
-      flash("链接失效失败，请稍后重试");
+      flash("操作失败，请稍后重试");
     }
   }
 
@@ -1861,7 +1850,7 @@ export default function Home() {
     }
     if (!link.token) return { ok: false };
     try {
-      const response = await fetch(`/api/shares?token=${encodeURIComponent(link.token)}`, {
+      const response = await fetch(`/api/shares?token=${encodeURIComponent(link.token)}&relink=1`, {
         method: "PUT",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
         body: JSON.stringify(nextSnapshot),
@@ -1945,13 +1934,17 @@ export default function Home() {
   }
 
   function importShareAsEditable(link: ShareLink) {
+    if (shareAvailability(link, Date.now()) !== "available") {
+      flash("这条分享快照已不可用");
+      return;
+    }
     void importShareSnapshots([link], () => `「${link.roadbookTitle}」已导入，可以继续编辑`);
   }
 
   function importAllSharesAsEditable() {
-    const targets = shareLinks.filter((link) => !shareHasIndependentSource(link, shareLinks, roadbooks));
+    const targets = shareManagementRows(shareLinks, roadbooks).filter((row) => row.needsImport).map((row) => row.link);
     if (!targets.length) {
-      flash("这些分享都已经有独立的可编辑路书");
+      flash("当前没有待导入的有效分享");
       return;
     }
     void importShareSnapshots(targets, (count) => `已导入 ${count} 条分享为可编辑路书`);
@@ -2542,12 +2535,13 @@ export default function Home() {
     const localNotice = syncBrowserShareSnapshots(roadbook, snapshot);
     if (options?.cloud === false) return localNotice;
 
-    const listResponse = await fetch("/api/shares", { headers: { Accept: "application/json" }, cache: "no-store" });
+    const listResponse = await fetch(`/api/shares?roadbookId=${encodeURIComponent(roadbook.id)}`, { headers: { Accept: "application/json" }, cache: "no-store" });
     if (!listResponse.ok) throw new Error("share_list_unavailable");
-    const payload = await listResponse.json() as { links?: Array<{ token?: string; roadbookId?: string; expiresAt?: string; permanent?: boolean }> };
+    const payload = await listResponse.json() as { links?: Array<{ token?: string; roadbookId?: string; expiresAt?: string; permanent?: boolean; unavailable?: boolean }> };
     const now = Date.now();
     const links = (payload.links ?? []).filter((link): link is { token: string; roadbookId?: string; expiresAt?: string } => Boolean(
       link.token
+      && !link.unavailable
       && link.roadbookId === roadbook.id
       && (link.permanent || !link.expiresAt || new Date(link.expiresAt).getTime() > now),
     ));
@@ -2900,7 +2894,7 @@ export default function Home() {
 
       {showLibrary && <RoadbookLibraryModal roadbooks={roadbooks} activeRoadbookId={activeRoadbookId} onClose={() => setShowLibrary(false)} onSelect={openRoadbook} onCreate={createRoadbook} onDelete={deleteRoadbook} />}
       {showCopyRoadbook && <CopyRoadbookModal sourceTitle={activeRoadbook.title} onClose={() => setShowCopyRoadbook(false)} onSave={copyRoadbook} />}
-      {showShareManager && <ShareManagerModal links={shareLinks} editableRoadbooks={roadbooks} isLoading={isLoadingShareLinks} importingShareKey={importingShareKey} onClose={() => setShowShareManager(false)} onRefresh={() => void refreshShareLinks()} onCopy={(link) => void copyShareLink(link)} onRevoke={(link) => void revokeShareLink(link)} onImport={importShareAsEditable} onImportAll={importAllSharesAsEditable} onOpen={openShareEditableSource} />}
+      {showShareManager && <ShareManagerModal links={shareLinks} editableRoadbooks={roadbooks} loadState={shareHistoryState} importingShareKey={importingShareKey} onClose={() => setShowShareManager(false)} onRefresh={() => void refreshShareLinks()} onCopy={(link) => void copyShareLink(link)} onRevoke={(link) => void revokeShareLink(link)} onImport={importShareAsEditable} onImportAll={importAllSharesAsEditable} onOpen={openShareEditableSource} />}
       {showAdminUsers && <AdminUsersModal users={adminUsers} isLoading={isLoadingAdminUsers} error={adminUsersError} deletingUserId={deletingAdminUserId} onClose={() => setShowAdminUsers(false)} onRefresh={() => void loadAdminUsers()} onDelete={(user) => void deleteAdminUser(user)} />}
       {showAddPlace && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && closePlaceSearch()}><div className="modal-card add-modal"><div className="modal-head"><div><span className="eyebrow">{editingStopId ? "EDIT A PLACE" : "ADD A PLACE"}</span><h2>{editingStopId ? "修改这个地点" : "把想去的地方放进来"}</h2></div><button type="button" className="modal-close" onClick={closePlaceSearch}>×</button></div><div className="search-box"><span>⌕</span><input value={query} placeholder="搜索景点、餐厅或酒店" onChange={(event) => { setQuery(event.target.value); schedulePlaceSearch(event.target.value); }} onKeyDown={(event) => event.key === "Enter" && (event.preventDefault(), searchPlacesImmediately(event.currentTarget.value))} /><button type="button" onClick={() => searchPlacesImmediately()}>搜索</button></div><div className="search-results">{searchResults.length ? searchResults.map((result) => <button className="search-result" type="button" key={result.id} title={editingStopId ? "修改地点" : "添加地点"} aria-label={`${editingStopId ? "修改为" : "添加"}${result.name}`} onClick={() => addSearchResult(result)}><span className="result-pin">⌖</span><span><strong>{result.name}</strong><small>{formatSearchResultMeta(result)}</small></span><span className={`result-add ${editingStopId ? "edit-result-icon" : ""}`} aria-hidden="true">{editingStopId ? "✎" : "＋"}</span></button>) : <div className="empty-results"><span>⌖</span><p>{query ? "正在结合当前行程位置搜索，或按回车立即搜索" : editingStopId ? "搜索并选择新的地点" : "搜索一个地点，加入第 " + (days.findIndex((day) => day.id === selectedDayId) + 1) + " 天"}</p></div>}</div><div className="modal-foot">{editingStopId ? "选择搜索结果后会替换原地点，行程类型、出发时间和备注会保留。" : "搜索会结合当天行程位置、城市和全国结果，并优先显示名称最匹配的地点。"}</div></div></div>}
 
@@ -2965,15 +2959,64 @@ function CopyRoadbookModal({ sourceTitle, onClose, onSave }: { sourceTitle: stri
   return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}><div className="modal-card copy-roadbook-modal" role="dialog" aria-modal="true" aria-labelledby="copy-roadbook-title"><div className="modal-head"><div><span className="eyebrow">COPY ROADBOOK</span><h2 id="copy-roadbook-title">复制当前路书</h2></div><button type="button" className="modal-close" onClick={onClose} aria-label="关闭">×</button></div><p>将复制所有天数、地点、备注和行程设置。路线会复用当前缓存，不会重新请求高德。</p><label>副本名称<input autoFocus value={title} maxLength={80} onChange={(event) => setTitle(event.target.value)} onKeyDown={(event) => event.key === "Enter" && onSave(title)} /></label><div className="modal-actions"><button className="ghost-button" type="button" onClick={onClose}>取消</button><button className="primary-button" type="button" onClick={() => onSave(title)}>保存并创建 <span>→</span></button></div></div></div>;
 }
 
-function ShareManagerModal({ links, editableRoadbooks, isLoading, importingShareKey, onClose, onRefresh, onCopy, onRevoke, onImport, onImportAll, onOpen }: { links: ShareLink[]; editableRoadbooks: Roadbook[]; isLoading: boolean; importingShareKey: string | null; onClose: () => void; onRefresh: () => void; onCopy: (link: ShareLink) => void; onRevoke: (link: ShareLink) => void; onImport: (link: ShareLink) => void; onImportAll: () => void; onOpen: (link: ShareLink) => void }) {
-  const [now] = useState(() => Date.now());
-  const pendingImportCount = links.filter((link) => !shareHasIndependentSource(link, links, editableRoadbooks)).length;
-  const isLoadingLinks = isLoading && !links.length;
+function ShareManagerModal({ links, editableRoadbooks, loadState, importingShareKey, onClose, onRefresh, onCopy, onRevoke, onImport, onImportAll, onOpen }: { links: ShareLink[]; editableRoadbooks: Roadbook[]; loadState: ShareHistoryState; importingShareKey: string | null; onClose: () => void; onRefresh: () => void; onCopy: (link: ShareLink) => void; onRevoke: (link: ShareLink) => void; onImport: (link: ShareLink) => void; onImportAll: () => void; onOpen: (link: ShareLink) => void }) {
+  const rows = shareManagementRows(links, editableRoadbooks);
+  const pendingImportCount = rows.filter((row) => row.needsImport).length;
+  const availableCount = rows.filter((row) => row.availability === "available").length;
+  const isLoadingLinks = loadState === "loading" && !links.length;
+  const countsUnknown = !links.length && loadState !== "ready";
+  const unknownLabel = loadState === "error" ? "—" : "…";
   const isImporting = Boolean(importingShareKey);
-  const linkCountLabel = isLoadingLinks ? "…" : String(links.length);
-  const pendingImportLabel = isLoadingLinks ? "…" : String(pendingImportCount);
-  const pendingImportClass = isLoadingLinks ? "pending" : pendingImportCount ? "warning" : "complete";
-  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}><div className="modal-card share-manager-modal" role="dialog" aria-modal="true" aria-labelledby="share-manager-title"><div className="modal-head"><div><span className="eyebrow">SHARE LINKS</span><h2 id="share-manager-title">分享管理</h2></div><div className="share-manager-head-actions">{pendingImportCount > 0 && <button className="import-all-share-button" type="button" disabled={isImporting} onClick={onImportAll}>{importingShareKey === "all" ? "正在导入…" : `导入全部 ${pendingImportCount} 条`}</button>}<button className="refresh-share-button" type="button" onClick={onRefresh} aria-label="刷新分享链接">↻</button><button type="button" className="modal-close" onClick={onClose}>×</button></div></div><p className="share-manager-lead">这里管理已经发出去的分享链接。每条链接都是当时的只读快照；可以把快照导入成一条独立的可编辑路书。云端链接默认有效期 30 天。</p><div className="collection-summary" aria-label="路书与分享链接数量"><div><strong>{editableRoadbooks.length}</strong><span>可编辑路书</span></div><div><strong>{linkCountLabel}</strong><span>分享链接</span></div><div className={pendingImportClass}><strong>{pendingImportLabel}</strong><span>待导入编辑</span></div></div><div className="share-explanation"><span aria-hidden="true">i</span><p>同一条路书可以生成多条链接。历史快照不会自动变成新的可编辑路书；多条链接若仍指向同一条路书，编辑时会互相覆盖。{pendingImportCount > 0 && `当前有 ${pendingImportCount} 条分享还没有独立的编辑源，可以逐条或全部导入。`}</p></div><div className="share-link-list">{isLoadingLinks ? <div className="share-manager-empty"><span>…</span><p>正在读取分享记录</p></div> : links.length ? links.map((link) => { const expired = !link.permanent && new Date(link.expiresAt).getTime() <= now; const hasIndependentSource = shareHasIndependentSource(link, links, editableRoadbooks); const linkKey = link.token ?? link.url; const importingThis = importingShareKey === linkKey; return <div className={`share-link-item ${expired ? "expired" : ""}`} key={linkKey}><div className="share-link-icon">↗</div><div className="share-link-copy"><strong>{link.roadbookTitle}</strong><small>{link.storage === "cloud" ? "云端链接" : "当前设备链接"} · 创建于 {new Date(link.createdAt).toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" })}</small><small>{link.alias ? `别名：${link.alias}` : "未设置别名"}</small><span>{link.permanent ? "长期有效" : expired ? "已过期" : `有效至 ${new Date(link.expiresAt).toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" })}`}</span><span className={`share-link-source ${hasIndependentSource ? "linked" : "unlinked"}`}>{hasIndependentSource ? "已有独立的可编辑路书" : "只读快照 · 还没有独立的可编辑路书"}</span></div><div className="share-link-actions">{hasIndependentSource ? <button type="button" onClick={() => onOpen(link)}>打开编辑</button> : <button className="import-share" type="button" disabled={isImporting} onClick={() => onImport(link)}>{importingThis ? "导入中…" : "导入编辑"}</button>}<button type="button" onClick={() => onCopy(link)}>复制</button><button className={link.storage === "cloud" && !expired ? "danger" : "muted"} type="button" onClick={() => onRevoke(link)}>{link.storage === "cloud" && !expired ? "失效" : "移除"}</button></div></div>; }) : <div className="share-manager-empty"><span>↗</span><p>还没有创建过分享链接</p><small>在路书编辑页点击“分享路书”后，链接会出现在这里。</small></div>}</div><div className="modal-foot">导入后会新增一条可编辑路书，并让这条分享指向它；之后保存会同步到该链接。当前设备链接是未配置 KV 时的本地备用方案。</div></div></div>;
+  const pendingImportClass = countsUnknown ? "pending" : pendingImportCount ? "warning" : "complete";
+  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
+    <div className="modal-card share-manager-modal" role="dialog" aria-modal="true" aria-labelledby="share-manager-title">
+      <div className="modal-head">
+        <div><span className="eyebrow">SHARE LINKS</span><h2 id="share-manager-title">分享管理</h2></div>
+        <div className="share-manager-head-actions">
+          {pendingImportCount > 0 && <button className="import-all-share-button" type="button" disabled={isImporting} onClick={onImportAll}>
+            {importingShareKey === "all" ? "正在导入…" : `导入全部 ${pendingImportCount} 条`}
+          </button>}
+          <button className="refresh-share-button" type="button" disabled={loadState === "loading"} onClick={onRefresh} aria-label="刷新分享链接">↻</button>
+          <button type="button" className="modal-close" onClick={onClose}>×</button>
+        </div>
+      </div>
+      <p className="share-manager-lead">这里列出已发出的分享记录。云端链接默认有效期为 30 天，有效的分享快照可以导入为独立的可编辑路书。</p>
+      {links.length > 0 && loadState !== "ready" && <p className="share-manager-lead" role="status">
+        {loadState === "loading" ? "正在读取云端记录，暂时显示本机缓存。" : "未能读取云端记录，当前仅显示本机缓存。可以点右上角刷新重试。"}
+      </p>}
+      <div className="collection-summary" aria-label="路书与分享记录数量">
+        <div><strong>{editableRoadbooks.length}</strong><span>可编辑路书</span></div>
+        <div><strong>{countsUnknown ? unknownLabel : links.length}</strong><span>{availableCount < links.length ? `分享记录（${availableCount} 条有效）` : "分享记录"}</span></div>
+        <div className={pendingImportClass}><strong>{countsUnknown ? unknownLabel : pendingImportCount}</strong><span>待导入编辑</span></div>
+      </div>
+      <div className="share-explanation"><span aria-hidden="true">i</span><p>同一条路书可以生成多条链接。如果多条有效链接指向同一条路书，保存时会一起更新。{pendingImportCount > 0 && `当前有 ${pendingImportCount} 条分享可以单独导入编辑。`}</p></div>
+      <div className="share-link-list">
+        {isLoadingLinks ? <div className="share-manager-empty"><span>…</span><p>正在读取分享记录</p></div> : rows.length ? rows.map(({ link, availability, hasSource, needsImport }) => {
+          const available = availability === "available";
+          const linkKey = link.token ?? link.url;
+          const lifetime = link.permanent || link.storage === "browser" ? "长期有效" : `有效至 ${new Date(link.expiresAt).toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" })}`;
+          return <div className={`share-link-item ${available ? "" : "expired"}`} key={linkKey}>
+            <div className="share-link-icon">↗</div>
+            <div className="share-link-copy">
+              <strong>{link.roadbookTitle}</strong>
+              <small>{link.storage === "cloud" ? "云端链接" : "当前设备链接"} · 创建于 {new Date(link.createdAt).toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" })}</small>
+              <small>{link.alias ? `别名：${link.alias}` : "未设置别名"}</small>
+              <span>{available ? lifetime : availability === "expired" ? "已过期" : "快照不可用"}</span>
+              {available && <span className={`share-link-source ${needsImport ? "unlinked" : "linked"}`}>{needsImport ? "只读快照 · 可导入为独立路书" : "已有独立的可编辑路书"}</span>}
+            </div>
+            <div className="share-link-actions">
+              {needsImport ? <button className="import-share" type="button" disabled={isImporting} onClick={() => onImport(link)}>{importingShareKey === linkKey ? "导入中…" : "导入编辑"}</button>
+                : hasSource && <button type="button" onClick={() => onOpen(link)}>{available ? "打开编辑" : "打开原路书"}</button>}
+              {available && <button type="button" onClick={() => onCopy(link)}>复制</button>}
+              <button className={link.storage === "cloud" && available ? "danger" : "muted"} type="button" onClick={() => onRevoke(link)}>{link.storage === "cloud" && available ? "失效" : "移除"}</button>
+            </div>
+          </div>;
+        }) : loadState === "error" ? <div className="share-manager-empty" role="status"><span>↻</span><p>未能读取云端记录</p><small>此设备没有缓存的分享记录。可以点右上角刷新重试。</small></div>
+          : <div className="share-manager-empty"><span>↗</span><p>还没有创建过分享链接</p><small>在路书编辑页点击“分享路书”后，链接会出现在这里。</small></div>}
+      </div>
+      <div className="modal-foot">导入会新增一条可编辑路书，之后保存会同步到相应的云端分享链接。当前设备链接是未配置 KV 时的本地备用方案。</div>
+    </div>
+  </div>;
 }
 
 function SettingsModal({ settings, onClose, onSave }: { settings: { jsKey: string; securityCode: string; webKey: string }; onClose: () => void; onSave: (settings: { jsKey: string; securityCode: string; webKey: string }) => void }) {

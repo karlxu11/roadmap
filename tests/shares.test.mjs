@@ -25,17 +25,21 @@ function setup() {
       writes.push(key);
       rows.set(key, { value, ...options });
     },
-    async list({ prefix }) {
+    async list({ prefix, limit = 1000, cursor }) {
       lists.push(prefix);
       const keys = [...rows].filter(([name]) => name.startsWith(prefix)).map(([name, row]) => ({ name, metadata: row.metadata, expiration: row.expiration }));
-      return { keys, list_complete: true };
+      keys.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+      const offset = Number(cursor ?? 0);
+      const next = offset + limit;
+      return { keys: keys.slice(offset, next), list_complete: next >= keys.length, cursor: String(next) };
     },
     async delete(key) { rows.delete(key); },
   };
-  const call = (ownerId, method, token, body) => manageShares(new Request("https://example.com/api/shares?token=" + (token ?? ""), {
+  const call = (ownerId, method, token, body, params = {}) => manageShares(new Request("https://example.com/api/shares?" + new URLSearchParams({ token: token ?? "", ...params }), {
     method, body: body === undefined ? undefined : JSON.stringify(body),
   }), kv, ownerId, aliases);
-  return { kv, call, writes, reads, lists, rows, aliases };
+  const list = async (ownerId, params) => (await (await call(ownerId, "GET", "", undefined, params)).json()).links;
+  return { kv, call, list, writes, reads, lists, rows, aliases };
 }
 
 const trip = (id, title) => ({ version: 1, createdAt: new Date().toISOString(), roadbook: { id, title, days: [] }, legs: {} });
@@ -204,4 +208,127 @@ test("listing and interrupted revocation accept existing object metadata", async
   await kv.delete("roadbook-share:" + token);
   assert.ok((await call("alice", "DELETE", token)).ok);
   assert.deepEqual((await (await call("alice", "GET")).json()).links, []);
+});
+
+test("management history distinguishes renewed, expired, missing permanent and revoked legacy shares within the account", async () => {
+  const { kv, list, call, aliases, reads, writes, lists, rows } = setup();
+  const oldDate = "2020-01-01T00:00:00.000Z";
+  const renewedUntil = Math.floor(Date.now() / 1000) + 86400;
+  const snapshot = trip("shared-trip", "原路书");
+  const legacy = (label, fields = {}) => ({
+    token: "old-token-" + label.padEnd(16, "0"), alias: label, createdAt: oldDate, expiresAt: oldDate,
+    roadbookId: "shared-trip", roadbookTitle: "原路书", ...fields,
+  });
+  const renewed = legacy("renewed");
+  const expired = legacy("expired");
+  const missingPermanent = legacy("long-gone", { permanent: true });
+  const revoked = legacy("revoked", { revoked: true });
+  const other = legacy("private", { ownerId: "another-user" });
+  await kv.put("roadbook-shares:index", JSON.stringify([renewed, expired, missingPermanent, revoked, other]));
+  await kv.put("roadbook-share:" + renewed.token, JSON.stringify(snapshot), { expiration: renewedUntil });
+  await kv.put("roadbook-share:" + other.token, JSON.stringify(snapshot));
+  writes.length = 0;
+  reads.length = 0;
+  lists.length = 0;
+  const history = await list("u_admin", { history: "1" });
+  assert.deepEqual(history.map((link) => link.alias).sort(), ["expired", "long-gone", "renewed"]);
+  assert.equal(history.find((link) => link.alias === "renewed").expiresAt, new Date(renewedUntil * 1000).toISOString());
+  assert.equal(history.find((link) => link.alias === "renewed").unavailable, undefined);
+  assert.ok(history.filter((link) => link.alias !== "renewed").every((link) => link.unavailable));
+  assert.deepEqual(writes, []);
+  assert.deepEqual(reads, ["roadbook-shares:index"]);
+  assert.deepEqual(lists, ["roadbook-share-content:u_admin:", "roadbook-share-history:u_admin:", "roadbook-share:"]);
+  assert.deepEqual((await list("u_admin")).map((link) => link.alias), ["renewed"]);
+  assert.deepEqual((await list("another-user", { history: "1" })).map((link) => link.alias), ["private"]);
+  assert.equal((await readPublicShare(kv, renewed.alias, aliases)).status, 200);
+  assert.equal((await readPublicShare(kv, expired.alias, aliases)).status, 404);
+  assert.equal((await readPublicShare(kv, missingPermanent.alias, aliases)).status, 404);
+
+  lists.length = 0;
+  assert.deepEqual(await list("u_admin", { roadbookId: "never-shared" }), []);
+  assert.deepEqual(lists, ["roadbook-share-content:u_admin:"]);
+  assert.deepEqual((await list("u_admin", { roadbookId: "shared-trip" })).map((link) => link.alias), ["renewed"]);
+  assert.ok((await call("u_admin", "PUT", renewed.token, trip("copy", "我的副本"), { relink: "1" })).ok);
+  assert.equal(rows.get("roadbook-share-content:u_admin:" + renewed.token).expiration, renewedUntil);
+  await kv.delete("roadbook-share:" + renewed.token);
+  await kv.delete("roadbook-share-content:u_admin:" + renewed.token);
+  const rebound = (await list("u_admin", { history: "1" })).find((link) => link.alias === "renewed");
+  assert.equal(rebound.unavailable, true);
+  assert.equal(rebound.roadbookId, "copy");
+
+  assert.equal((await call("another-user", "DELETE", expired.token)).status, 404);
+  assert.ok((await call("u_admin", "DELETE", expired.token)).ok);
+  assert.equal(rows.get("roadbook-share-content:u_admin:" + expired.token + ":revoked").expiration, undefined);
+  assert.ok(!(await list("u_admin", { history: "1" })).some((link) => link.token === expired.token));
+});
+
+test("partial access directory pages continue or check the exact remaining legacy token", async () => {
+  const { kv, list } = setup();
+  const candidates = ["a", "b", "x", "z"].map((letter) => ({
+    token: letter.repeat(16), alias: letter, createdAt: "2020-01-01", expiresAt: "2020-02-01",
+    roadbookId: "trip", roadbookTitle: "Trip", ownerId: "owner",
+  }));
+  await kv.put("roadbook-shares:index", JSON.stringify(candidates));
+  for (const name of ["b", "m", "n", "x", "z"]) await kv.put("roadbook-share:" + name.repeat(16), JSON.stringify(trip("trip", name)));
+  const originalList = kv.list;
+  kv.list = (options) => originalList(options.prefix === "roadbook-share:" ? { ...options, limit: 1 } : options);
+  const history = await list("owner", { history: "1" });
+  assert.deepEqual(history.filter((link) => !link.unavailable).map((link) => link.alias).sort(), ["b", "x", "z"]);
+  assert.ok(history.filter((link) => !link.unavailable).every((link) => link.permanent));
+  assert.deepEqual(history.filter((link) => link.unavailable).map((link) => link.alias), ["a"]);
+});
+
+test("expired new publications retain only their last explicit binding and can be removed by their owner", async () => {
+  const { kv, rows, list, call, writes } = setup();
+  const { token } = await (await call("alice", "POST", "", { alias: "history-alias", snapshot: trip("source", "Title") })).json();
+  const receiptKey = "roadbook-share-history:alice:" + token;
+  const contentKey = "roadbook-share-content:alice:" + token;
+  const accessKey = "roadbook-share:" + token;
+  const oversizedTitle = "多日自驾".repeat(300);
+  assert.ok((await call("alice", "PUT", token, trip("independent", oversizedTitle), { relink: "1" })).ok);
+  assert.equal(rows.get(receiptKey).metadata, undefined);
+  writes.length = 0;
+  assert.ok((await call("alice", "PUT", token, trip("independent", "当前标题"))).ok);
+  assert.deepEqual(writes, [contentKey]);
+  assert.equal((await list("alice", { history: "1" }))[0].roadbookTitle, "当前标题");
+  await kv.delete(accessKey);
+  await kv.delete(contentKey);
+  writes.length = 0;
+  const [history] = await list("alice", { history: "1" });
+  assert.equal(history.roadbookId, "independent");
+  assert.equal(history.roadbookTitle, oversizedTitle);
+  assert.equal(history.unavailable, true);
+  assert.deepEqual(await list("alice", { roadbookId: "independent" }), []);
+  assert.deepEqual(await list("bob", { history: "1" }), []);
+  assert.deepEqual(writes, []);
+  assert.equal((await readPublicShare(kv, token)).status, 404);
+  assert.equal(JSON.parse(rows.get(receiptKey).value).roadbook, undefined);
+  assert.equal((await call("bob", "DELETE", token)).status, 404);
+  assert.ok((await call("alice", "DELETE", token)).ok);
+  assert.deepEqual(await list("alice", { history: "1" }), []);
+  assert.equal(rows.has(receiptKey), false);
+});
+
+test("failed publication leaves no receipt, and account cleanup removes expired and hidden receipts", async () => {
+  const { kv, call, list, rows } = setup();
+  const realPut = kv.put;
+  kv.put = async (...args) => {
+    if (args[0].startsWith("roadbook-share-history:")) throw new Error("quota exceeded");
+    return realPut(...args);
+  };
+  const body = { alias: "retry-history", snapshot: trip("id", "Title") };
+  assert.equal((await call("owner", "POST", "", body)).status, 503);
+  assert.deepEqual(await list("owner", { history: "1" }), []);
+  kv.put = realPut;
+  const { token } = await (await call("owner", "POST", "", body)).json();
+  await kv.delete("roadbook-share:" + token);
+  await kv.delete("roadbook-share-content:owner:" + token);
+  const receiptKey = "roadbook-share-history:owner:" + token;
+  const receipt = rows.get(receiptKey);
+  await revokeUserShares(kv, "owner");
+  assert.equal(rows.has(receiptKey), false);
+  rows.set(receiptKey, receipt); // Simulate a stale in-flight rebind after deletion.
+  assert.deepEqual(await list("owner", { history: "1" }), []);
+  await revokeUserShares(kv, "owner");
+  assert.equal(rows.has(receiptKey), false);
 });
