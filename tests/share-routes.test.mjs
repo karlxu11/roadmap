@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fillMissingShareRoutes, hasDetailedSharePath, shareRouteCoverage } from "../app/share-routes.ts";
-import { routeCacheKey } from "../app/prepare-share-routes.ts";
+import { planShareRoutes, routeCacheKey } from "../app/prepare-share-routes.ts";
 
 const a = { id: "a", lng: 110, lat: 24 };
 const b = { id: "b", lng: 111, lat: 24 };
@@ -24,6 +24,24 @@ test("straight placeholders and paths cut off at either end do not count as day 
   assert.equal(hasDetailedSharePath([[110, 24], [110.2, 24], [110.4, 24]], [a, b]), false);
   assert.equal(hasDetailedSharePath([[110.5, 24], [110.7, 24], [111, 24]], [a, b]), false);
   assert.equal(hasDetailedSharePath([[110, 24], [110.5, 24.1], [111, 24]], [a, b]), true);
+});
+
+test("coincident stops can reuse AMap's two identical snapped road points on a fresh device", () => {
+  const arrival = { ...a, id: "arrival" };
+  const stops = [a, arrival];
+  const snapped = [[110, 24.0003], [110, 24.0003]];
+  const key = routeCacheKey(stops);
+  const original = snapshot([stops], { a: { distance: 1, duration: 2, tolls: 0 } }, { [key]: snapped });
+  const retained = fillMissingShareRoutes(snapshot([stops]), original);
+  assert.deepEqual(retained, original);
+  assert.deepEqual(shareRouteCoverage(retained), { missingLegs: 0, missingTolls: 0, missingPaths: 0 });
+  const plan = planShareRoutes(retained.roadbook.days, retained, () => undefined, {});
+  assert.deepEqual(plan.requests, []);
+  assert.deepEqual(plan.paths[key], snapped);
+  assert.equal(hasDetailedSharePath(snapped, [a, { ...arrival, lng: a.lng + 0.00001 }]), false);
+  assert.equal(hasDetailedSharePath(snapped, [a, b, arrival]), false);
+  assert.equal(hasDetailedSharePath([[111, 24], [111, 24]], stops), false);
+  assert.equal(hasDetailedSharePath([[110, 24], [110, 24.0003]], stops), false);
 });
 
 test("a pending stop does not discard the known geometry of adjacent navigable stops in the same day", () => {

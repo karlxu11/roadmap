@@ -24,12 +24,19 @@ export function isNavigableShareStop(value: unknown): value is ShareStop {
 // Legacy straight-line placeholders and paths truncated before the final
 // destination do not count as a recorded driving route.
 export function hasDetailedSharePath(path: unknown, stops: readonly Coordinates[]): path is [number, number][] {
-  if (!Array.isArray(path) || stops.length < 2 || path.length <= Math.max(stops.length, 2)) return false;
+  if (!Array.isArray(path) || stops.length < 2 || path.length < 2) return false;
   if (!path.every((p: unknown) => Array.isArray(p) && p.length >= 2 && Number.isFinite(p[0]) && Number.isFinite(p[1])
     && Math.abs(p[0]) <= 180 && Math.abs(p[1]) <= 90)) return false;
   const near = (point: [number, number], stop: Coordinates) => Math.hypot(
     (point[0] - stop.lng) * Math.cos(stop.lat * Math.PI / 180), point[1] - stop.lat,
   ) < 0.03;
+  // AMap can snap coincident stops to the same road point and return it twice.
+  if (path.length === 2) {
+    const [first, last] = path;
+    return first[0] === last[0] && first[1] === last[1] && near(first, stops[0])
+      && stops.every(stop => stop.lng === stops[0].lng && stop.lat === stops[0].lat);
+  }
+  if (path.length <= stops.length) return false;
   return near(path[0], stops[0]) && near(path[path.length - 1], stops[stops.length - 1]);
 }
 
