@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { changeShareAccess, claimShareAlias, lookupShareAlias } from "./share-registry.ts";
 import { fillMissingShareRoutes, shareRouteCoverage } from "../app/share-routes.ts";
 
@@ -161,8 +162,7 @@ function readDirectoryEntry(raw: unknown): DirectoryEntry | null {
   return isLink(entry) ? entry : null;
 }
 
-async function store(kv: KVNamespace, link: Link, snapshot: Snapshot) {
-  const full = summary(link, snapshot);
+async function store(kv: KVNamespace, link: Link, snapshot: Snapshot, full = summary(link, snapshot)) {
   // An oversized title or ID can be read back from the snapshot; unusually
   // large legacy link metadata can also be recovered from the access record.
   const metadata = encodeSummary(full)
@@ -413,6 +413,45 @@ async function retainSnapshot(kv: KVNamespace, token: string, ownerId: string) {
   return json({ ok: true, retained: true, changed: true });
 }
 
+// A maintenance binding calls this inside the token's writer queue to recover
+// an expired legacy map. Public access is restored only by the owner's renewal.
+async function restoreArchive(kv: KVNamespace, token: string, ownerId: string, draft: Snapshot, last?: Lifetime) {
+  if (ownerId === ADMIN || !isToken(token)) return missing();
+  const owned = await ownedShare(kv, token, ownerId);
+  if (!owned) return missing();
+  const { reference, access } = owned;
+  if (access || (last && (active(last) || last.renewal?.at !== reference.renewal?.at))) {
+    return json({ ok: false, error: "share_access_changed" }, 409);
+  }
+  const user = await kv.get<{ id?: string }>("roadbook-user:id:" + ownerId, "json");
+  if (user?.id !== ownerId) return missing();
+  const current = await kv.get<Snapshot>(keyFor(reference), "json");
+  if (current !== null) {
+    if (!isSnapshot(current)) return json({ ok: false, error: "share_archive_invalid" }, 409);
+    const coverage = shareRouteCoverage(current);
+    if (coverage.missingLegs || coverage.missingPaths || coverage.missingTolls) {
+      return json({ ok: false, error: "share_routes_incomplete", coverage }, 409);
+    }
+    return json({ ok: true, changed: false, coverage });
+  }
+  const books = await kv.get<Snapshot["roadbook"][]>("roadbooks:user:" + ownerId, "json");
+  const matches = reference.roadbookId && Array.isArray(books)
+    ? books.filter((book) => book?.id === reference.roadbookId) : [];
+  if (!matches.length) return json({ ok: false, error: "share_source_missing" }, 409);
+  if (matches.length !== 1 || !isDeepStrictEqual(matches[0], draft.roadbook)) {
+    return json({ ok: false, error: "share_source_changed" }, 409);
+  }
+  const snapshot = fillMissingShareRoutes<Snapshot>({
+    version: 1, createdAt: new Date().toISOString(), roadbook: matches[0], legs: {}, paths: {},
+  }, draft);
+  const coverage = shareRouteCoverage(snapshot);
+  if (coverage.missingLegs || coverage.missingPaths || coverage.missingTolls) {
+    return json({ ok: false, error: "share_routes_incomplete", coverage }, 409);
+  }
+  await store(kv, reference, snapshot, reference);
+  return json({ ok: true, changed: true, coverage });
+}
+
 async function renew(kv: KVNamespace, aliases: DurableObjectNamespace, storage: DurableObjectStorage,
   token: string, ownerId: string, duration: Duration, draft: unknown, prepareRoutes: boolean, allowPartial: boolean,
   last?: Lifetime, pending?: Lifetime) {
@@ -504,7 +543,7 @@ async function editSnapshot(kv: KVNamespace, located: Located, snapshot: Snapsho
 export async function mutateShareAccess(request: Request, kv: KVNamespace, storage: DurableObjectStorage, aliases?: DurableObjectNamespace) {
   const input = await request.json() as {
     link?: ContentRef; token?: string; ownerId?: string; duration?: Duration; snapshot?: Snapshot;
-    generation?: number; edit?: "sync" | "repair" | "retain"; prepareRoutes?: boolean; allowPartial?: boolean;
+    generation?: number; edit?: "sync" | "repair" | "retain" | "restoreArchive"; prepareRoutes?: boolean; allowPartial?: boolean;
   };
   const last = storage.kv.get<Lifetime>("lastRenewal");
   const pending = storage.kv.get<Lifetime>("pendingRenewal");
@@ -519,6 +558,11 @@ export async function mutateShareAccess(request: Request, kv: KVNamespace, stora
   if (storage.kv.get("revoked") || !input.token || !input.ownerId || (last && scope(last) !== input.ownerId)
       || (pending && scope(pending) !== input.ownerId)) return missing();
   if (request.method === "PUT" && input.edit === "retain") return retainSnapshot(kv, input.token, input.ownerId);
+  if (request.method === "PUT" && input.edit === "restoreArchive") {
+    if (pending) return json({ ok: false, error: "share_access_changed" }, 409);
+    if (!isSnapshot(input.snapshot)) return json({ ok: false, error: "invalid_snapshot" }, 400);
+    return restoreArchive(kv, input.token, input.ownerId, input.snapshot, last);
+  }
   if (request.method === "PUT" && isSnapshot(input.snapshot)) {
     if (last?.renewal && last.renewal.at !== input.generation) return missing();
     const located = await locate(kv, input.token, false);

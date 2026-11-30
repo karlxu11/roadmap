@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { manageShares, readPublicShare, revokeUserShares, sharePageAvailable } from "../worker/shares.ts";
+import { changeShareAccess } from "../worker/share-registry.ts";
 import { planShareRoutes, routeCacheKey } from "../app/prepare-share-routes.ts";
 
 import { createAliasNamespace } from "./helpers/share-aliases.mjs";
@@ -709,6 +710,70 @@ test("retention migrates an already-renewed link using its latest generation and
   assert.equal((await readPublicShare(kv, old.alias, aliases)).status, 404);
   assert.equal((await renew("alice", old.token, { duration: "1y", prepareRoutes: true })).status, 200);
   assert.deepEqual((await (await readPublicShare(kv, old.alias, aliases)).json()).snapshot, saved);
+});
+
+test("private recovery of a missing ordinary-user archive only stores its verified map until the owner renews", async () => {
+  const { kv, rows, list, writes, renew, aliases, call } = setup();
+  const link = expiredLegacy({ ownerId: "alice", permanent: true });
+  const snapshot = mapFixture("用户后来改名的原稿");
+  const { id, title, days } = snapshot.roadbook;
+  await kv.put("roadbook-shares:index", JSON.stringify([link]));
+  await kv.put("roadbook-user:id:alice", JSON.stringify({ id: "alice" }));
+  await kv.put("roadbooks:user:alice", JSON.stringify([{ title, days, id }]));
+  const previousList = await list("alice", { history: "1" });
+  const body = { edit: "restoreArchive", ownerId: "alice", token: link.token, snapshot };
+  const restore = () => changeShareAccess(aliases, link.token, "PUT", body);
+  const content = "roadbook-share-content:alice:" + link.token;
+  writes.length = 0;
+  assert.equal((await call("alice", "PUT", link.token, body)).status, 404);
+  const first = await restore();
+  assert.deepEqual(await first.json(), { ok: true, changed: true, coverage: { missingLegs: 0, missingTolls: 0, missingPaths: 0 } });
+  assert.equal((await (await restore()).json()).changed, false);
+  assert.deepEqual(writes, [content]);
+  assert.equal(rows.get(content).expiration, undefined);
+  const saved = await kv.get(content, "json");
+  assert.deepEqual(saved.roadbook, snapshot.roadbook);
+  assert.deepEqual(saved.legs, snapshot.legs);
+  assert.deepEqual(saved.paths, snapshot.paths);
+  assert.deepEqual(await list("alice", { history: "1" }), previousList);
+  for (const reference of [link.token, link.alias]) {
+    assert.equal(await sharePageAvailable(reference, kv, aliases), false);
+    assert.equal((await readPublicShare(kv, reference, aliases)).status, 404);
+  }
+  assert.equal((await renew("alice", link.token, { duration: "1y", prepareRoutes: true })).status, 200);
+  assert.deepEqual((await (await readPublicShare(kv, link.alias, aliases)).json()).snapshot, saved);
+  writes.length = 0;
+  assert.equal((await restore()).status, 409);
+  assert.deepEqual(writes, []);
+});
+
+test("private recovery rejects other accounts, revoked links, altered originals and incomplete routes", async () => {
+  const { kv, writes, aliases, call } = setup();
+  const link = expiredLegacy({ ownerId: "alice" }), snapshot = mapFixture("用户原稿");
+  const archive = "roadbook-share-content:alice:" + link.token;
+  const restore = (ownerId, data = snapshot) => changeShareAccess(aliases, link.token, "PUT",
+    { token: link.token, ownerId, edit: "restoreArchive", snapshot: data });
+  await kv.put("roadbook-shares:index", JSON.stringify([link]));
+  await kv.put("roadbooks:user:bob", JSON.stringify([snapshot.roadbook]));
+  await kv.put("roadbook-user:id:bob", JSON.stringify({ id: "bob" }));
+  assert.equal((await restore("bob")).status, 404);
+  assert.equal((await restore("u_admin")).status, 404);
+  assert.equal((await restore("alice")).status, 404);
+  await kv.put("roadbook-user:id:alice", JSON.stringify({ id: "alice" }));
+  assert.equal((await (await restore("alice")).json()).error, "share_source_missing");
+  await kv.put("roadbooks:user:alice", JSON.stringify([snapshot.roadbook]));
+  writes.length = 0;
+  const changed = { ...snapshot, roadbook: { ...snapshot.roadbook, title: "已过时的原稿" } };
+  assert.equal((await (await restore("alice", changed)).json()).error, "share_source_changed");
+  assert.equal((await (await restore("alice", { ...snapshot, paths: {} })).json()).error, "share_routes_incomplete");
+  assert.deepEqual(writes, []);
+  await kv.put(archive, JSON.stringify({ ...snapshot, legs: {} }));
+  writes.length = 0;
+  assert.equal((await (await restore("alice")).json()).error, "share_routes_incomplete");
+  assert.deepEqual(writes, []);
+  assert.equal((await call("alice", "DELETE", link.token)).status, 200);
+  assert.equal((await restore("alice")).status, 404);
+  assert.equal(await kv.get(archive), null);
 });
 
 test("retention copies legacy raw data privately while preserving the original access expiry", async (t) => {
