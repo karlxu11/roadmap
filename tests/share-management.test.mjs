@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { shareManagementRows } from "../app/share-management.ts";
+import { mergeShareHistory, shareManagementRows } from "../app/share-management.ts";
 
 const now = Date.parse("2026-11-30T12:00:00Z");
 const cloud = { roadbookId: "trip", storage: "cloud", expiresAt: "2026-12-01T12:00:00Z" };
@@ -21,4 +21,14 @@ test("only available snapshots need importing when the editable source is missin
   assert.deepEqual(shareManagementRows([expired], [], now)[0], {
     link: expired, availability: "expired", hasSource: false, needsImport: false,
   });
+});
+
+test("a confirmed renewal survives a stale history read without bringing back deleted records", () => {
+  const stale = { ...expired, token: "old-link", unavailable: true };
+  const renewed = { ...cloud, token: stale.token, renewalConfirmedAt: now };
+  const browser = { ...cloud, storage: "browser", url: "https://example.com/?share=embedded" };
+  assert.deepEqual(mergeShareHistory([stale], [browser, renewed], now + 1), [renewed, browser]);
+  assert.deepEqual(mergeShareHistory([], [browser, renewed], now + 1), [browser]);
+  assert.deepEqual(mergeShareHistory([stale], [renewed], now + 60_001), [stale]);
+  assert.deepEqual(mergeShareHistory([{ ...cloud, token: stale.token }], [renewed], now + 1), [{ ...cloud, token: stale.token }]);
 });

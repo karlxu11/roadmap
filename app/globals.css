@@ -169,7 +169,7 @@ button { cursor: pointer; }
 .share-explanation > span { width: 15px; height: 15px; flex: 0 0 15px; display: grid; place-items: center; border-radius: 50%; background: #dce4ff; color: #536cc2; font-size: 10px; font-weight: 800; }
 .share-explanation p { margin: 0; }
 .share-link-list { display: grid; gap: 8px; max-height: 390px; overflow: auto; }
-.share-link-item { display: flex; align-items: center; gap: 11px; padding: 13px 12px; border: 1px solid #e6ebe1; border-radius: 8px; background: #fff; }
+.share-link-item { display: flex; flex-wrap: wrap; align-items: center; gap: 11px; padding: 13px 12px; border: 1px solid #e6ebe1; border-radius: 8px; background: #fff; }
 .share-link-item.expired { background: #fafaf7; }
 .share-link-icon { width: 29px; height: 29px; display: grid; place-items: center; flex-shrink: 0; border-radius: 8px; background: #fdf0e7; color: var(--orange); font-size: 17px; }
 .share-link-copy { display: grid; gap: 5px; min-width: 0; flex: 1; }
@@ -189,6 +189,14 @@ button { cursor: pointer; }
 .share-link-actions button.danger { border-color: #ead5c8; background: #fff8f1; color: #b47758; }
 .share-link-actions button.danger:hover { border-color: #dcae93; background: #fff0e3; color: var(--orange); }
 .share-link-actions button.muted { color: #a5ada4; }
+.share-renewal { flex-basis: 100%; min-width: 0; padding-top: 10px; border-top: 1px solid #dfe5ec; }
+.share-renewal fieldset { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; border: 0; }
+.share-renewal legend { margin-bottom: 6px; padding: 0; color: var(--ink); font-size: 12px; font-weight: 700; }
+.share-renewal label { display: inline-flex; align-items: center; gap: 5px; padding: 5px 8px; border: 1px solid #dce3eb; border-radius: 6px; background: #fff; color: #526157; font-size: 12px; cursor: pointer; }
+.share-renewal input { margin: 0; accent-color: var(--green); }
+.share-renewal p { margin: 9px 0; color: #566577; font-size: 11px; line-height: 1.65; overflow-wrap: anywhere; }
+.share-renewal p.share-renewal-error { color: #9d452e; }
+.share-renewal .share-link-actions { justify-content: flex-end; }
 .share-manager-empty { min-height: 170px; display: grid; place-content: center; justify-items: center; color: #b0b8af; font-size: 11px; }
 .share-manager-empty > span { color: #d6b28f; font-size: 25px; }
 .share-manager-empty p { margin: 10px 0 0; }
@@ -769,8 +777,11 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   .topbar { height: 64px; padding: 0 14px; }
   .brand-mark { width: 34px; height: 34px; border-radius: 10px; font-size: 18px; }
   .brand-name { font-size: 16px; }
-  .brand-name span, .brand-tagline, .new-roadbook-button, .avatar, .share-manager-button { display: none; }
+  .brand-name span, .brand-tagline, .new-roadbook-button, .avatar { display: none; }
   .top-actions { gap: 5px; }
+  .share-manager-button { width: 34px; height: 34px; }
+  .share-link-item > .share-link-actions { flex-basis: 100%; flex-wrap: wrap; }
+  .share-renewal label, .share-link-actions button { min-height: 34px; }
   .library-button { height: 34px; padding: 0 10px; }
   .admin-users-button { display: grid; width: 34px; height: 34px; place-items: center; }
   .map-settings-button { display: grid; width: 34px; height: 34px; place-items: center; }

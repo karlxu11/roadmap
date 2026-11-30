@@ -9,7 +9,7 @@ import { resolveHydratedRoadbooks, resolveSuccessfulSaveDuringBaselineMigration,
 import { failedRoute, nextRouteRetry, restoreRouteRetry, routeCanRun, type RouteRetry } from "./route-retry";
 import { combineRoutePaths, hasDrawableRoutePath, normalizeRoutePath, projectRoutePaths } from "./route-path";
 import { inlineShareUrl, publishShare } from "./share-url";
-import { shareAvailability, shareManagementRows, type ShareLink } from "./share-management";
+import { mergeShareHistory, renewalDurations, shareAvailability, shareManagementRows, type CloudShareLink, type RenewalDuration, type ShareLink } from "./share-management";
 import { normalizedStayMinutes } from "./stay-time";
 import { collectPrintLegs, preparePrintMetrics, readPrintMetrics, type PrintMetric } from "./print-metrics";
 
@@ -991,6 +991,7 @@ export default function Home() {
   const [shareLinks, setShareLinks] = useState<ShareLink[]>([]);
   const [shareHistoryState, setShareHistoryState] = useState<ShareHistoryState>("ready");
   const shareHistoryRequest = useRef(0);
+  const [renewingShareToken, setRenewingShareToken] = useState<string | null>(null);
   const [importingShareKey, setImportingShareKey] = useState<string | null>(null);
   const [showCumulativeTolls, setShowCumulativeTolls] = useState(false);
   const [editorMapMode, setEditorMapMode] = useState<"overview" | "day">("day");
@@ -1791,12 +1792,11 @@ export default function Home() {
     try {
       const response = await fetch("/api/shares?history=1", { headers: { Accept: "application/json" }, cache: "no-store" });
       if (!response.ok) throw new Error("share_history_unavailable");
-      const payload = await response.json() as { links?: Array<Omit<ShareLink, "url" | "storage"> & { token: string }> };
+      const payload = await response.json() as { links?: CloudShareLink[] };
       if (!Array.isArray(payload.links)) throw new Error("invalid_share_history");
       if (!isCurrent()) return;
       const cloudLinks: ShareLink[] = payload.links.map((link) => ({ ...link, url: shareUrlForReference(link.alias ?? link.token), storage: "cloud" }));
-      const browserLinks = localLinks.filter((link) => link.storage === "browser");
-      const next = [...cloudLinks, ...browserLinks.filter((link) => !cloudLinks.some((cloudLink) => cloudLink.token === link.token))];
+      const next = mergeShareHistory(cloudLinks, loadLocalShareLinks(storageScope));
       saveLocalShareLinks(next, storageScope);
       setShareLinks(next);
       setShareHistoryState("ready");
@@ -1816,6 +1816,48 @@ export default function Home() {
       flash("分享链接已复制");
     } catch {
       flash("复制失败，请检查浏览器剪贴板权限");
+    }
+  }
+
+  async function renewShareLink(link: ShareLink, duration: RenewalDuration): Promise<string | null> {
+    if (readOnly || !authReady || storageScope !== storageScopeRef.current || !link.token || link.storage !== "cloud") {
+      return "请重新打开分享管理后再续期。";
+    }
+    if (renewingShareToken) return "正在处理续期，请稍候。";
+    setRenewingShareToken(link.token);
+    const source = roadbooks.find((book) => book.id === link.roadbookId);
+    try {
+      const response = await fetch(`/api/shares?renew=${encodeURIComponent(link.token)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ duration, snapshot: source ? buildShareSnapshot(source) : undefined }),
+        cache: "no-store",
+      });
+      if (response.status === 401) return "登录已过期，请重新登录。";
+      const payload = await response.json() as { ok?: boolean; link?: CloudShareLink; error?: string };
+      if (payload.error === "share_source_missing") return "云端快照已清除，且无法找到匹配的原路书。请恢复原路书后再续期。";
+      if (payload.error === "share_still_active") return "这条分享已经有效，请刷新分享记录查看到期日。";
+      if (payload.error === "share_alias_conflict") return "原别名已关联其他分享，这条链接无法续期。";
+      if (payload.error === "share_not_found") return "这条分享已被移除或不属于当前账号，请刷新分享记录。";
+      if (!response.ok || !payload.ok || payload.link?.token !== link.token || !Number.isFinite(Date.parse(payload.link.expiresAt))) {
+        return "未能确认续期结果，请刷新分享记录后重试。";
+      }
+      if (storageScopeRef.current !== storageScope) return "账号已切换，请打开当前账号的分享管理。";
+      const confirmed: ShareLink = { ...payload.link, url: link.url, storage: "cloud", renewalConfirmedAt: Date.now() };
+      ++shareHistoryRequest.current;
+      const cached = loadLocalShareLinks(storageScope);
+      const current = cached.length ? cached : shareLinks;
+      const next = current.map((item) => item.token === confirmed.token ? confirmed : item);
+      if (!next.some((item) => item.token === confirmed.token)) next.unshift(confirmed);
+      saveLocalShareLinks(next, storageScope);
+      setShareLinks(next);
+      setShareHistoryState("ready");
+      flash(`原分享链接已续期至 ${new Date(confirmed.expiresAt).toLocaleDateString("zh-CN")}`);
+      return null;
+    } catch {
+      return "未能确认续期结果，请刷新分享记录后重试。";
+    } finally {
+      setRenewingShareToken(null);
     }
   }
 
@@ -2906,7 +2948,7 @@ export default function Home() {
 
       {showLibrary && <RoadbookLibraryModal roadbooks={roadbooks} activeRoadbookId={activeRoadbookId} onClose={() => setShowLibrary(false)} onSelect={openRoadbook} onCreate={createRoadbook} onDelete={deleteRoadbook} />}
       {showCopyRoadbook && <CopyRoadbookModal sourceTitle={activeRoadbook.title} onClose={() => setShowCopyRoadbook(false)} onSave={copyRoadbook} />}
-      {showShareManager && <ShareManagerModal links={shareLinks} editableRoadbooks={roadbooks} loadState={shareHistoryState} importingShareKey={importingShareKey} onClose={() => setShowShareManager(false)} onRefresh={() => void refreshShareLinks()} onCopy={(link) => void copyShareLink(link)} onRevoke={(link) => void revokeShareLink(link)} onImport={importShareAsEditable} onImportAll={importAllSharesAsEditable} onOpen={openShareEditableSource} />}
+      {showShareManager && <ShareManagerModal links={shareLinks} editableRoadbooks={roadbooks} loadState={shareHistoryState} importingShareKey={importingShareKey} renewingShareToken={renewingShareToken} onRenew={renewShareLink} onClose={() => setShowShareManager(false)} onRefresh={() => void refreshShareLinks()} onCopy={(link) => void copyShareLink(link)} onRevoke={(link) => void revokeShareLink(link)} onImport={importShareAsEditable} onImportAll={importAllSharesAsEditable} onOpen={openShareEditableSource} />}
       {showAdminUsers && <AdminUsersModal users={adminUsers} isLoading={isLoadingAdminUsers} error={adminUsersError} deletingUserId={deletingAdminUserId} onClose={() => setShowAdminUsers(false)} onRefresh={() => void loadAdminUsers()} onDelete={(user) => void deleteAdminUser(user)} />}
       {showAddPlace && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && closePlaceSearch()}><div className="modal-card add-modal"><div className="modal-head"><div><span className="eyebrow">{editingStopId ? "EDIT A PLACE" : "ADD A PLACE"}</span><h2>{editingStopId ? "修改这个地点" : "把想去的地方放进来"}</h2></div><button type="button" className="modal-close" onClick={closePlaceSearch}>×</button></div><div className="search-box"><span>⌕</span><input value={query} placeholder="搜索景点、餐厅或酒店" onChange={(event) => { setQuery(event.target.value); schedulePlaceSearch(event.target.value); }} onKeyDown={(event) => event.key === "Enter" && (event.preventDefault(), searchPlacesImmediately(event.currentTarget.value))} /><button type="button" onClick={() => searchPlacesImmediately()}>搜索</button></div><div className="search-results">{searchResults.length ? searchResults.map((result) => <button className="search-result" type="button" key={result.id} title={editingStopId ? "修改地点" : "添加地点"} aria-label={`${editingStopId ? "修改为" : "添加"}${result.name}`} onClick={() => addSearchResult(result)}><span className="result-pin">⌖</span><span><strong>{result.name}</strong><small>{formatSearchResultMeta(result)}</small></span><span className={`result-add ${editingStopId ? "edit-result-icon" : ""}`} aria-hidden="true">{editingStopId ? "✎" : "＋"}</span></button>) : <div className="empty-results"><span>⌖</span><p>{query ? "正在结合当前行程位置搜索，或按回车立即搜索" : editingStopId ? "搜索并选择新的地点" : "搜索一个地点，加入第 " + (days.findIndex((day) => day.id === selectedDayId) + 1) + " 天"}</p></div>}</div><div className="modal-foot">{editingStopId ? "选择搜索结果后会替换原地点，行程类型、出发时间和备注会保留。" : "搜索会结合当天行程位置、城市和全国结果，并优先显示名称最匹配的地点。"}</div></div></div>}
 
@@ -2971,7 +3013,25 @@ function CopyRoadbookModal({ sourceTitle, onClose, onSave }: { sourceTitle: stri
   return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}><div className="modal-card copy-roadbook-modal" role="dialog" aria-modal="true" aria-labelledby="copy-roadbook-title"><div className="modal-head"><div><span className="eyebrow">COPY ROADBOOK</span><h2 id="copy-roadbook-title">复制当前路书</h2></div><button type="button" className="modal-close" onClick={onClose} aria-label="关闭">×</button></div><p>将复制所有天数、地点、备注和行程设置。路线会复用当前缓存，不会重新请求高德。</p><label>副本名称<input autoFocus value={title} maxLength={80} onChange={(event) => setTitle(event.target.value)} onKeyDown={(event) => event.key === "Enter" && onSave(title)} /></label><div className="modal-actions"><button className="ghost-button" type="button" onClick={onClose}>取消</button><button className="primary-button" type="button" onClick={() => onSave(title)}>保存并创建 <span>→</span></button></div></div></div>;
 }
 
-function ShareManagerModal({ links, editableRoadbooks, loadState, importingShareKey, onClose, onRefresh, onCopy, onRevoke, onImport, onImportAll, onOpen }: { links: ShareLink[]; editableRoadbooks: Roadbook[]; loadState: ShareHistoryState; importingShareKey: string | null; onClose: () => void; onRefresh: () => void; onCopy: (link: ShareLink) => void; onRevoke: (link: ShareLink) => void; onImport: (link: ShareLink) => void; onImportAll: () => void; onOpen: (link: ShareLink) => void }) {
+function ShareManagerModal({ links, editableRoadbooks, loadState, importingShareKey, renewingShareToken, onRenew, onClose, onRefresh, onCopy, onRevoke, onImport, onImportAll, onOpen }: {
+  links: ShareLink[];
+  editableRoadbooks: Roadbook[];
+  loadState: ShareHistoryState;
+  importingShareKey: string | null;
+  renewingShareToken: string | null;
+  onRenew: (link: ShareLink, duration: RenewalDuration) => Promise<string | null>;
+  onClose: () => void;
+  onRefresh: () => void;
+  onCopy: (link: ShareLink) => void;
+  onRevoke: (link: ShareLink) => void;
+  onImport: (link: ShareLink) => void;
+  onImportAll: () => void;
+  onOpen: (link: ShareLink) => void;
+}) {
+  const [renewalToken, setRenewalToken] = useState<string | null>(null);
+  const [duration, setDuration] = useState<RenewalDuration>("30d");
+  const [renewalError, setRenewalError] = useState("");
+  const isRenewing = renewingShareToken !== null;
   const rows = shareManagementRows(links, editableRoadbooks);
   const pendingImportCount = rows.filter((row) => row.needsImport).length;
   const availableCount = rows.filter((row) => row.availability === "available").length;
@@ -2985,10 +3045,10 @@ function ShareManagerModal({ links, editableRoadbooks, loadState, importingShare
       <div className="modal-head">
         <div><span className="eyebrow">SHARE LINKS</span><h2 id="share-manager-title">分享管理</h2></div>
         <div className="share-manager-head-actions">
-          {pendingImportCount > 0 && <button className="import-all-share-button" type="button" disabled={isImporting} onClick={onImportAll}>
+          {pendingImportCount > 0 && <button className="import-all-share-button" type="button" disabled={isImporting || isRenewing} onClick={onImportAll}>
             {importingShareKey === "all" ? "正在导入…" : `导入全部 ${pendingImportCount} 条`}
           </button>}
-          <button className="refresh-share-button" type="button" disabled={loadState === "loading"} onClick={onRefresh} aria-label="刷新分享链接">↻</button>
+          <button className="refresh-share-button" type="button" disabled={loadState === "loading" || isRenewing} onClick={onRefresh} aria-label="刷新分享链接">↻</button>
           <button type="button" className="modal-close" onClick={onClose}>×</button>
         </div>
       </div>
@@ -3006,7 +3066,10 @@ function ShareManagerModal({ links, editableRoadbooks, loadState, importingShare
         {isLoadingLinks ? <div className="share-manager-empty"><span>…</span><p>正在读取分享记录</p></div> : rows.length ? rows.map(({ link, availability, hasSource, needsImport }) => {
           const available = availability === "available";
           const linkKey = link.token ?? link.url;
-          const lifetime = link.permanent || link.storage === "browser" ? "长期有效" : `有效至 ${new Date(link.expiresAt).toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" })}`;
+          const canRenew = !available && link.storage === "cloud" && Boolean(link.token);
+          const selectingRenewal = canRenew && renewalToken === link.token;
+          const renewalSource = selectingRenewal ? editableRoadbooks.find((book) => book.id === link.roadbookId) : undefined;
+          const lifetime = link.permanent || link.storage === "browser" ? "长期有效" : `有效至 ${new Date(link.expiresAt).toLocaleDateString("zh-CN", { year: "numeric", month: "numeric", day: "numeric" })}`;
           return <div className={`share-link-item ${available ? "" : "expired"}`} key={linkKey}>
             <div className="share-link-icon">↗</div>
             <div className="share-link-copy">
@@ -3017,11 +3080,40 @@ function ShareManagerModal({ links, editableRoadbooks, loadState, importingShare
               {available && <span className={`share-link-source ${needsImport ? "unlinked" : "linked"}`}>{needsImport ? "只读快照 · 可导入为独立路书" : "已有独立的可编辑路书"}</span>}
             </div>
             <div className="share-link-actions">
-              {needsImport ? <button className="import-share" type="button" disabled={isImporting} onClick={() => onImport(link)}>{importingShareKey === linkKey ? "导入中…" : "导入编辑"}</button>
+              {needsImport ? <button className="import-share" type="button" disabled={isImporting || isRenewing} onClick={() => onImport(link)}>{importingShareKey === linkKey ? "导入中…" : "导入编辑"}</button>
                 : hasSource && <button type="button" onClick={() => onOpen(link)}>{available ? "打开编辑" : "打开原路书"}</button>}
+              {canRenew && <button className="import-share" type="button" disabled={isRenewing || isImporting || loadState !== "ready"} aria-expanded={selectingRenewal} onClick={() => {
+                setRenewalToken(selectingRenewal ? null : link.token!);
+                setDuration("30d");
+                setRenewalError("");
+              }}>续期</button>}
               {available && <button type="button" onClick={() => onCopy(link)}>复制</button>}
-              <button className={link.storage === "cloud" && available ? "danger" : "muted"} type="button" onClick={() => onRevoke(link)}>{link.storage === "cloud" && available ? "失效" : "移除"}</button>
+              <button className={link.storage === "cloud" && available ? "danger" : "muted"} type="button" disabled={isRenewing} onClick={() => onRevoke(link)}>{link.storage === "cloud" && available ? "失效" : "移除"}</button>
             </div>
+            {selectingRenewal && <form className="share-renewal" onSubmit={async (event) => {
+              event.preventDefault();
+              if (isRenewing || isImporting || loadState !== "ready") return;
+              setRenewalError("");
+              const error = await onRenew(link, duration);
+              if (error) setRenewalError(error);
+              else setRenewalToken(null);
+            }}>
+              <fieldset disabled={isRenewing}>
+                <legend>续期期限（从现在起）</legend>
+                {Object.entries(renewalDurations).map(([value, label]) => <label key={value}>
+                  <input type="radio" name="share-renew-duration" checked={duration === value} onChange={() => setDuration(value as RenewalDuration)} value={value} />
+                  {label}
+                </label>)}
+              </fieldset>
+              <p>续期后，持有原链接的人可再次查看云端快照。{renewalSource
+                ? `若快照已清除，将分享《${renewalSource.title}》在本机的当前版本，含尚未同步的编辑。`
+                : "当前库中没有对应的原路书，只有云端仍保留快照时才能续期。"}</p>
+              {renewalError && <p className="share-renewal-error" role="alert">{renewalError}</p>}
+              <div className="share-link-actions">
+                <button type="button" disabled={isRenewing} onClick={() => setRenewalToken(null)}>取消</button>
+                <button className="import-share" type="submit" disabled={isRenewing || isImporting || loadState !== "ready"}>{isRenewing ? "续期中…" : "确认续期"}</button>
+              </div>
+            </form>}
           </div>;
         }) : loadState === "error" ? <div className="share-manager-empty" role="status"><span>↻</span><p>未能读取云端记录</p><small>此设备没有缓存的分享记录。可以点右上角刷新重试。</small></div>
           : <div className="share-manager-empty"><span>↗</span><p>还没有创建过分享链接</p><small>在路书编辑页点击“分享路书”后，链接会出现在这里。</small></div>}

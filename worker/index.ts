@@ -537,7 +537,7 @@ async function deleteUserData(env: Env, user: UserRecord) {
     env.ROADBOOK_KV.delete(userByIdKey(user.id)),
     env.ROADBOOK_KV.delete(userRoadbookStorageKey(user.id)),
     deleteUserSessions(env, user.id),
-    revokeUserShares(env.ROADBOOK_KV, user.id),
+    revokeUserShares(env.ROADBOOK_KV, user.id, env.SHARE_ALIASES),
     deleteKvKeys(env, [
       ...await listKvKeys(env, `${AMAP_ROUTE_CACHE_PREFIX}user:${user.id}:`),
       ...await listKvKeys(env, `${AMAP_SEARCH_CACHE_PREFIX}user:${user.id}:`),
@@ -597,6 +597,12 @@ const worker = {
     const accountMode = await accountAuthEnabled(env);
     let currentUser = accountMode ? await getSessionUser(request, env) : null;
 
+    // A public token lets visitors read; restoring an expired token requires
+    // a management session, or the legacy installation's site password.
+    if (url.pathname === "/api/shares" && request.method === "POST" && url.searchParams.has("renew")
+        && (accountMode ? !currentUser : !configuredPassword || !await isAuthorized(request, configuredPassword))) {
+      return Response.json({ ok: false, error: "unauthorized" }, { status: 401, headers: { "Cache-Control": "no-store" } });
+    }
     if (accountMode) {
       const admin = await ensureAdmin(env);
 

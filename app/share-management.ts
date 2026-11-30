@@ -9,7 +9,12 @@ export type ShareLink = {
   permanent?: boolean;
   unavailable?: boolean;
   storage: "cloud" | "browser";
+  renewalConfirmedAt?: number;
 };
+
+export const renewalDurations = { "30d": "30 天", "3m": "3 个月", "6m": "6 个月", "1y": "1 年" } as const;
+export type RenewalDuration = keyof typeof renewalDurations;
+export type CloudShareLink = Omit<ShareLink, "url" | "storage" | "renewalConfirmedAt"> & { token: string };
 
 export function shareAvailability(link: ShareLink, now: number) {
   // Inline links carry the snapshot in their URL, including older links that
@@ -33,4 +38,17 @@ export function shareManagementRows(links: ShareLink[], roadbooks: { id: string 
     const needsImport = availability === "available" && (!hasSource || activeCounts.get(link.roadbookId) !== 1);
     return { link, availability, hasSource, needsImport };
   });
+}
+
+export function mergeShareHistory(cloud: ShareLink[], cached: ShareLink[], now = Date.now()): ShareLink[] {
+  const cachedByToken = new Map(cached.filter((link) => link.storage === "cloud").map((link) => [link.token, link]));
+  const links = cloud.map((link) => {
+    const previous = cachedByToken.get(link.token);
+    // A different KV edge can still list the expired receipt just after a renewal.
+    if (previous?.renewalConfirmedAt && now - previous.renewalConfirmedAt < 60_000
+      && shareAvailability(previous, now) === "available" && shareAvailability(link, now) !== "available") return previous;
+    return link;
+  });
+  const cloudTokens = new Set(cloud.map((link) => link.token));
+  return [...links, ...cached.filter((link) => link.storage === "browser" && !cloudTokens.has(link.token))];
 }

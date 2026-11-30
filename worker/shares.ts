@@ -1,7 +1,7 @@
-import { claimShareAlias, lookupShareAlias } from "./share-alias.ts";
+import { changeShareAccess, claimShareAlias, lookupShareAlias } from "./share-registry.ts";
 
-// A token's access record is created once and removed on revoke. Snapshot saves
-// only touch that token's owner-scoped content, so a late save cannot reopen it.
+// Only publication and explicit renewal create public access. A normal save
+// writes content for the lifetime it observed; it cannot restore a revoked URL.
 const ACCESS = "roadbook-share:";
 const CONTENT = "roadbook-share-content:";
 const HISTORY = "roadbook-share-history:";
@@ -16,7 +16,10 @@ type Snapshot = {
   legs: object;
   createdAt: string;
 };
+type Duration = "30d" | "3m" | "6m" | "1y";
+type Renewal = { at: number; duration: Duration };
 type Link = {
+  renewal?: Renewal;
   token: string; alias?: string; revoked?: boolean; ownerId?: string;
   roadbookId: string; roadbookTitle: string; createdAt: string; expiresAt: string; permanent?: boolean;
 };
@@ -27,13 +30,14 @@ type Summary = Link & { needsSummary?: boolean };
 type Revocation = { token: string; revoked: true };
 type SummaryReference = { token: string; needsAccess: true };
 type DirectoryEntry = Summary | Revocation | SummaryReference;
-type Lifetime = Pick<Link, "token" | "ownerId" | "expiresAt" | "permanent">;
+type Lifetime = Pick<Link, "token" | "ownerId" | "expiresAt" | "permanent" | "renewal">;
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
 const missing = () => json({ ok: false, error: "share_not_found" }, 404);
 const isToken = (value: string) => /^[A-Za-z0-9_-]{16,64}$/.test(value);
 const scope = (link: Pick<Link, "ownerId">) => link.ownerId || ADMIN;
 const historyKey = (link: Pick<Link, "ownerId" | "token">) => HISTORY + scope(link) + ":" + link.token;
-const keyFor = (link: Lifetime) => CONTENT + scope(link) + ":" + link.token;
+const contentPrefix = (link: Pick<Link, "ownerId" | "token">) => CONTENT + scope(link) + ":" + link.token;
+const keyFor = (link: Lifetime) => contentPrefix(link) + (link.renewal ? ":r" + link.renewal.at : "");
 
 function isSnapshot(value: unknown): value is Snapshot {
   if (!value || typeof value !== "object") return false;
@@ -49,7 +53,7 @@ function isLink(value: unknown): value is Link {
     && typeof link.createdAt === "string" && typeof link.expiresAt === "string";
 }
 
-function active(link: Link) {
+function active(link: Pick<Link, "expiresAt" | "permanent" | "revoked">) {
   return !link.revoked && (link.permanent || Date.parse(link.expiresAt) > Date.now());
 }
 
@@ -202,6 +206,9 @@ async function shareDirectory(kv: KVNamespace, ownerId: string | undefined, hist
         const snapshot = await kv.get<Snapshot>(item.name, "json");
         if (isSnapshot(snapshot)) link = summary(link, snapshot);
       }
+      // An old in-flight save can recreate an earlier generation briefly.
+      // The newest generation remains authoritative regardless of list order.
+      if ((link.renewal?.at ?? 0) < (links.get(link.token)?.renewal?.at ?? 0)) continue;
       links.set(link.token, link);
       liveContent.add(link.token);
     }
@@ -217,12 +224,15 @@ async function shareDirectory(kv: KVNamespace, ownerId: string | undefined, hist
           hiddenReceipts.push(item.name);
           continue;
         }
-        if (liveContent.has(token)) continue;
+        // Legacy content or a stale save from an earlier generation may still
+        // exist after renewal. A newer receipt takes precedence in that case.
         // Only the publication summary survives expiry. An unusually large
         // title is stored in the value instead of KV's 1 KiB metadata field.
         const link = readDirectoryEntry(item.metadata) ?? await kv.get(item.name, "json");
         if (isLink(link) && link.token === token && (!ownerId || scope(link) === ownerId)) {
-          links.set(token, legacyTokens.has(token) ? link : { ...link, unavailable: true });
+          const current = links.get(token);
+          if (liveContent.has(token) && (current?.renewal?.at ?? 0) >= (link.renewal?.at ?? 0)) continue;
+          links.set(token, legacyTokens.has(token) && !link.renewal ? link : { ...link, unavailable: true });
         }
       }
       cursor = page.list_complete ? undefined : page.cursor;
@@ -237,9 +247,16 @@ async function shareDirectory(kv: KVNamespace, ownerId: string | undefined, hist
 async function checkLegacyAccess(kv: KVNamespace, links: ListedLink[]) {
   if (!links.length) return;
   const pending = new Map(links.map((link) => [ACCESS + link.token, link]));
-  function found(link: ListedLink, expiration?: number) {
+  function found(link: ListedLink, key: KVNamespaceListKey<unknown, string>) {
+    const expiration = key.expiration;
+    if (link.renewal && (key.metadata as { renewedAt?: number } | undefined)?.renewedAt !== link.renewal.at) {
+      link.unavailable = true;
+      return;
+    }
     link.permanent = expiration === undefined;
-    if (expiration !== undefined) link.expiresAt = new Date(expiration * 1000).toISOString();
+    if (expiration !== undefined && !(link.renewal && Math.ceil(Date.parse(link.expiresAt) / 1000) === expiration)) {
+      link.expiresAt = new Date(expiration * 1000).toISOString();
+    }
   }
   let cursor: string | undefined;
   // Four pages bound work in a large multi-user namespace. A single remaining
@@ -252,7 +269,7 @@ async function checkLegacyAccess(kv: KVNamespace, links: ListedLink[]) {
     for (const key of page.keys) {
       const link = pending.get(key.name);
       if (link) {
-        found(link, key.expiration);
+        found(link, key);
         pending.delete(key.name);
       }
     }
@@ -269,7 +286,7 @@ async function checkLegacyAccess(kv: KVNamespace, links: ListedLink[]) {
   await Promise.all([...pending].map(async ([name, link]) => {
     const page = await kv.list({ prefix: name, limit: 1 });
     const key = page.keys.find((item) => item.name === name);
-    if (key) found(link, key.expiration);
+    if (key) found(link, key);
     else link.unavailable = true;
   }));
 }
@@ -279,12 +296,12 @@ async function listLinks(kv: KVNamespace, ownerId: string | undefined, params: U
   const roadbookId = params.get("roadbookId");
   const { links, legacyTokens } = await shareDirectory(kv, ownerId, history);
   const candidates = [...links.values()].filter((link) => roadbookId === null || link.roadbookId === roadbookId);
-  await checkLegacyAccess(kv, candidates.filter((link) => legacyTokens.has(link.token)));
+  await checkLegacyAccess(kv, candidates.filter((link) => legacyTokens.has(link.token) || link.renewal));
   return candidates.filter((link) => history || (!link.unavailable && active(link)))
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
-async function revoke(kv: KVNamespace, link: Lifetime) {
+async function revoke(kv: KVNamespace, link: Lifetime, generations: Lifetime[] = []) {
   await kv.delete(ACCESS + link.token);
   // A distinct list marker survives a stale writer on a different edge. The
   // permanent alias reservation is separate and can never point at new data.
@@ -292,15 +309,154 @@ async function revoke(kv: KVNamespace, link: Lifetime) {
   // The index and the rebind receipt outlive the snapshot. A permanent marker
   // also hides a stale receipt if an in-flight rebind finishes after deletion.
   await kv.delete(historyKey(link));
-  await kv.put(keyFor(link) + ":revoked", "null", { metadata: marker });
-  await kv.delete(keyFor(link));
+  await kv.put(contentPrefix(link) + ":revoked", "null", { metadata: marker });
+  const keys = new Set([contentPrefix(link), keyFor(link), ...generations.map(keyFor)]);
+  for (const key of keys) await kv.delete(key);
 }
 
-export async function revokeUserShares(kv: KVNamespace, ownerId: string) {
+async function revokeManaged(kv: KVNamespace, link: Lifetime, aliases?: DurableObjectNamespace) {
+  if (!aliases) return revoke(kv, link);
+  const response = await changeShareAccess(aliases, link.token, "DELETE", { link });
+  if (!response.ok) throw new Error("Share revocation failed");
+}
+
+function isDuration(value: unknown): value is Duration {
+  return value === "30d" || value === "3m" || value === "6m" || value === "1y";
+}
+
+function renewalEnd(now: number, duration: Duration) {
+  if (duration === "30d") return new Date(now + TTL * 1000).toISOString();
+  // Advance calendar months in China Standard Time, keeping the local hour.
+  const offset = 8 * 3600_000;
+  const date = new Date(now + offset);
+  const day = date.getUTCDate();
+  const months = duration === "3m" ? 3 : duration === "6m" ? 6 : 12;
+  date.setUTCMonth(date.getUTCMonth() + months + 1, 0);
+  date.setUTCDate(Math.min(day, date.getUTCDate()));
+  return new Date(date.getTime() - offset).toISOString();
+}
+
+async function renew(kv: KVNamespace, aliases: DurableObjectNamespace, storage: DurableObjectStorage,
+  token: string, ownerId: string, duration: Duration, draft: unknown, last?: Lifetime, pending?: Lifetime) {
+  const target = { token, ownerId };
+  const [marker, receipt, oldLinks, access] = await Promise.all([
+    kv.get(contentPrefix(target) + ":revoked"),
+    kv.get<Link>(historyKey(target), "json"),
+    legacyLinks(kv),
+    kv.get<Access | Snapshot>(ACCESS + token, "json"),
+  ]);
+  const legacy = oldLinks.find((item) => item.token === token);
+  if (marker !== null || legacy?.revoked || (legacy && scope(legacy) !== ownerId)) return missing();
+  const accessLink = access && "format" in access && access.format === 2 ? access.link : null;
+  // Receipts retain explicit rebinds, including those since the last renewal.
+  let reference = receipt ?? legacy ?? accessLink;
+  // Publications from before receipts may still have their original directory
+  // entry even after losing the access key. Its owner and token must agree.
+  if (!reference) {
+    const name = contentPrefix(target);
+    const page = await kv.list<unknown>({ prefix: name, limit: 1 });
+    const item = page.keys.find((entry) => entry.name === name);
+    const old = readDirectoryEntry(item?.metadata);
+    if (isLink(old)) reference = old;
+  }
+  if (!isLink(reference) || reference.revoked || reference.token !== token || scope(reference) !== ownerId
+      || (accessLink && scope(accessLink) !== ownerId) || (last && scope(last) !== ownerId)
+      || (pending && scope(pending) !== ownerId)) return missing();
+  const key = keyFor(reference);
+  const stored = await kv.get<Snapshot>(key, "json");
+  const stillActive = () => json({ ok: false, error: "share_still_active" }, 409);
+  if (isSnapshot(access)) return stillActive(); // The raw legacy snapshot itself grants access.
+  if (accessLink && active(accessLink)) {
+    const live = keyFor(accessLink) === key ? stored : await kv.get<Snapshot>(keyFor(accessLink), "json");
+    if (isSnapshot(live)) {
+      if (accessLink.renewal?.duration !== duration) return stillActive();
+      // A Worker restart can occur just after KV granted access.
+      if (pending && pending.renewal?.at === accessLink.renewal.at) {
+        storage.kv.put("lastRenewal", pending);
+        storage.kv.delete("pendingRenewal");
+      }
+      return json({ ok: true, link: summary(accessLink, live) });
+    }
+  }
+  const sameGrant = last && active(last) ? last : undefined;
+  if (sameGrant && sameGrant.renewal?.duration !== duration) return stillActive();
+  const source = isSnapshot(stored) ? stored : draft;
+  if (!isSnapshot(source) || (!isSnapshot(stored) && (!reference.roadbookId || source.roadbook.id !== reference.roadbookId))) {
+    return json({ ok: false, error: "share_source_missing" }, 409);
+  }
+  if (reference.alias) {
+    const designated = await lookupShareAlias(aliases, reference.alias)
+      ?? oldLinks.find((candidate) => candidate.alias === reference.alias || candidate.token === reference.alias)?.token;
+    if (designated !== token || normalizeAlias(reference.alias) !== reference.alias) {
+      return json({ ok: false, error: "share_alias_conflict" }, 409);
+    }
+  }
+  const now = Date.now();
+  const retry = pending?.renewal?.duration === duration && active(pending) ? pending : undefined;
+  const grant = sameGrant ?? retry ?? { renewal: { at: now, duration }, expiresAt: renewalEnd(now, duration) };
+  const link = summary({ ...reference, renewal: grant.renewal, expiresAt: grant.expiresAt, permanent: false }, source);
+  // A save that started before expiration can finish, but writes only the
+  // previous generation. Commit access after the new snapshot and receipt.
+  const lifetime: Lifetime = { token, ownerId, renewal: link.renewal, expiresAt: link.expiresAt };
+  if (pending && keyFor(pending) !== keyFor(lifetime)) await kv.delete(keyFor(pending));
+  // Keep a pointer through partial KV failures, so removing this history entry
+  // also erases its staged snapshot, even before a grant was ever committed.
+  storage.kv.put("pendingRenewal", lifetime);
+  await store(kv, link, source);
+  await storeHistory(kv, link, source);
+  await kv.put(ACCESS + token, JSON.stringify({ format: 2, link } satisfies Access), {
+    ...expiration(link), metadata: { renewedAt: link.renewal!.at },
+  });
+  storage.transactionSync(() => {
+    storage.kv.put("lastRenewal", lifetime);
+    storage.kv.delete("pendingRenewal");
+  });
+  return json({ ok: true, link });
+}
+
+async function editSnapshot(kv: KVNamespace, located: Located, snapshot: Snapshot, relink: boolean) {
+  const link: ListedLink = located.link;
+  if (located.original) {
+    // Do not let the replacement expire before the original legacy access.
+    await checkLegacyAccess(kv, [link]);
+    if (link.unavailable) return missing();
+  }
+  await store(kv, link, snapshot);
+  if (relink) await storeHistory(kv, link, snapshot);
+  return json({ ok: true });
+}
+
+// Account checks happen in the Worker. Look up history ownership again inside
+// this token's object before making any previously private content accessible.
+export async function mutateShareAccess(request: Request, kv: KVNamespace, storage: DurableObjectStorage, aliases?: DurableObjectNamespace) {
+  const input = await request.json() as { link?: Lifetime; token?: string; ownerId?: string; duration?: Duration; snapshot?: Snapshot; generation?: number };
+  const last = storage.kv.get<Lifetime>("lastRenewal");
+  const pending = storage.kv.get<Lifetime>("pendingRenewal");
+  if (request.method === "DELETE" && input.link) {
+    // Record the decision before KV I/O to reject queued or retried grants.
+    storage.kv.put("revoked", true);
+    await revoke(kv, input.link, [last, pending].filter((link): link is Lifetime => Boolean(link)));
+    storage.kv.delete("lastRenewal");
+    storage.kv.delete("pendingRenewal");
+    return json({ ok: true });
+  }
+  if (storage.kv.get("revoked") || !input.token || !input.ownerId) return missing();
+  if (request.method === "PUT" && isSnapshot(input.snapshot)) {
+    if (last?.renewal && last.renewal.at !== input.generation) return missing();
+    const located = await locate(kv, input.token, false);
+    if (!located || scope(located.link) !== input.ownerId || (located.original && !located.indexed)
+        || located.link.renewal?.at !== input.generation) return missing();
+    return editSnapshot(kv, located, input.snapshot, true);
+  }
+  if (request.method !== "POST" || !aliases || !isDuration(input.duration)) return missing();
+  return renew(kv, aliases, storage, input.token, input.ownerId, input.duration, input.snapshot, last, pending);
+}
+
+export async function revokeUserShares(kv: KVNamespace, ownerId: string, aliases?: DurableObjectNamespace) {
   // Old saves could extend the raw KV lifetime without updating its index
   // date. Remove those snapshots when deleting the account as well.
   const { links, hiddenReceipts } = await shareDirectory(kv, ownerId, true);
-  for (const link of links.values()) await revoke(kv, link);
+  for (const link of links.values()) await revokeManaged(kv, link, aliases);
   for (const key of hiddenReceipts) await kv.delete(key);
 }
 
@@ -374,7 +530,18 @@ export async function manageShares(request: Request, kv: KVNamespace | undefined
     try { body = await request.json(); }
     catch { return json({ ok: false, error: "invalid_json" }, 400); }
   }
-  const input = body && typeof body === "object" ? body as { snapshot?: unknown; alias?: unknown } : {};
+  const input = body && typeof body === "object" ? body as { snapshot?: unknown; alias?: unknown; duration?: unknown } : {};
+  const params = new URL(request.url).searchParams;
+  if (request.method === "POST" && params.has("renew")) {
+    const token = params.get("renew") ?? "";
+    if (!isToken(token)) return json({ ok: false, error: "invalid_token" }, 400);
+    if (!isDuration(input.duration)) return json({ ok: false, error: "invalid_duration" }, 400);
+    if (input.snapshot !== undefined && !isSnapshot(input.snapshot)) return json({ ok: false, error: "invalid_snapshot" }, 400);
+    if (!aliases) return json({ ok: false, error: "storage_unavailable" }, 503);
+    try {
+      return await changeShareAccess(aliases, token, "POST", { token, ownerId: ownerId ?? ADMIN, duration: input.duration, snapshot: input.snapshot });
+    } catch { return json({ ok: false, error: "storage_unavailable" }, 503); }
+  }
   const snapshot = isSnapshot(body) ? body : input.snapshot;
   if (request.method !== "DELETE" && !isSnapshot(snapshot)) return json({ ok: false, error: "invalid_snapshot" }, 400);
   if (request.method === "POST" && isSnapshot(snapshot)) {
@@ -388,7 +555,7 @@ export async function manageShares(request: Request, kv: KVNamespace | undefined
   if (!located && request.method === "DELETE") {
     const legacy = (await legacyLinks(kv)).find((link) => link.token === token);
     if (legacy && (!ownerId || ownerId === scope(legacy))) {
-      await revoke(kv, legacy);
+      await revokeManaged(kv, legacy, aliases);
       return json({ ok: true });
     }
     const prefix = CONTENT + (ownerId ?? ADMIN) + ":" + token;
@@ -398,10 +565,10 @@ export async function manageShares(request: Request, kv: KVNamespace | undefined
     if (content && content.token === token && item) {
       // The access record was already removed. KV still supplies the content
       // key's expiration even if its metadata only contains a compact pointer.
-      await revoke(kv, isLink(content) ? content : {
+      await revokeManaged(kv, isLink(content) ? content : {
         token, ownerId, permanent: item.expiration === undefined,
         expiresAt: new Date((item.expiration ?? 0) * 1000).toISOString(),
-      });
+      }, aliases);
       return json({ ok: true });
     }
     if (page.keys.some((key) => key.name === prefix + ":revoked")) {
@@ -410,22 +577,18 @@ export async function manageShares(request: Request, kv: KVNamespace | undefined
     }
     const receipt = await kv.get(historyKey({ token, ownerId }), "json");
     if (isLink(receipt) && receipt.token === token && (!ownerId || scope(receipt) === ownerId)) {
-      await revoke(kv, receipt);
+      await revokeManaged(kv, receipt, aliases);
       return json({ ok: true });
     }
   }
   if (!located || (ownerId && (ownerId !== scope(located.link) || (located.original && !located.indexed)))) return missing();
-  if (request.method === "DELETE") await revoke(kv, located.link);
+  if (request.method === "DELETE") await revokeManaged(kv, located.link, aliases);
   else if (isSnapshot(snapshot)) {
-    const link: ListedLink = located.link;
-    if (located.original) {
-      // Use the real lifetime for the replacement too. Expiring it before
-      // access would make a live URL silently revert to the old snapshot.
-      await checkLegacyAccess(kv, [link]);
-      if (link.unavailable) return missing();
+    const relink = params.get("relink") === "1";
+    if (relink && aliases) {
+      return changeShareAccess(aliases, token, "PUT", { token, ownerId: scope(located.link), snapshot, generation: located.link.renewal?.at });
     }
-    await store(kv, link, snapshot);
-    if (new URL(request.url).searchParams.get("relink") === "1") await storeHistory(kv, link, snapshot);
+    return editSnapshot(kv, located, snapshot, relink);
   }
   return json({ ok: true });
 }

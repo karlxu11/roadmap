@@ -79,7 +79,7 @@ test("stores share snapshots behind a short token", async () => {
     async delete(key) { records.delete(key); },
   };
   const snapshot = { version: 1, roadbook: { days: [] }, legs: {}, createdAt: new Date().toISOString() };
-  const env = { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) }, ROADBOOK_KV: kv, SHARE_ALIASES: createAliasNamespace() };
+  const env = { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) }, ROADBOOK_KV: kv, SHARE_ALIASES: createAliasNamespace(kv) };
   const createResponse = await worker.fetch(
     new Request("http://localhost/api/shares", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(snapshot) }),
     env,
@@ -162,4 +162,8 @@ test("share pages bypass the editor password", async () => {
   assert.equal(mapConfigResponse.status, 200);
   const editorResponse = await worker.fetch(new Request("http://localhost/"), env, { waitUntil() {}, passThroughOnException() {} });
   assert.equal(editorResponse.status, 401);
+  const renewal = await worker.fetch(new Request("http://localhost/api/shares?renew=historic-share-123456", {
+    method: "POST", body: JSON.stringify({ duration: "1y", snapshot }),
+  }), env, { waitUntil() {}, passThroughOnException() {} });
+  assert.equal(renewal.status, 401);
 });

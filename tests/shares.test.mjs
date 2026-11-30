@@ -5,16 +5,18 @@ import { manageShares, readPublicShare, revokeUserShares } from "../worker/share
 import { createAliasNamespace } from "./helpers/share-aliases.mjs";
 
 function setup() {
-  const aliases = createAliasNamespace();
   const rows = new Map();
   const writes = [];
   const reads = [];
   const lists = [];
+  function live(row) {
+    return row && (row.expiration === undefined || row.expiration * 1000 > Date.now());
+  }
   const kv = {
     async get(key, type) {
       reads.push(key);
       const row = rows.get(key);
-      return row ? (type === "json" ? JSON.parse(row.value) : row.value) : null;
+      return live(row) ? (type === "json" ? JSON.parse(row.value) : row.value) : null;
     },
     async put(key, value, options = {}) {
       if (options.metadata !== undefined) {
@@ -27,7 +29,7 @@ function setup() {
     },
     async list({ prefix, limit = 1000, cursor }) {
       lists.push(prefix);
-      const keys = [...rows].filter(([name]) => name.startsWith(prefix)).map(([name, row]) => ({ name, metadata: row.metadata, expiration: row.expiration }));
+      const keys = [...rows].filter(([name, row]) => name.startsWith(prefix) && live(row)).map(([name, row]) => ({ name, metadata: row.metadata, expiration: row.expiration }));
       keys.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
       const offset = Number(cursor ?? 0);
       const next = offset + limit;
@@ -35,11 +37,13 @@ function setup() {
     },
     async delete(key) { rows.delete(key); },
   };
+  const aliases = createAliasNamespace(kv);
   const call = (ownerId, method, token, body, params = {}) => manageShares(new Request("https://example.com/api/shares?" + new URLSearchParams({ token: token ?? "", ...params }), {
     method, body: body === undefined ? undefined : JSON.stringify(body),
   }), kv, ownerId, aliases);
   const list = async (ownerId, params) => (await (await call(ownerId, "GET", "", undefined, params)).json()).links;
-  return { kv, call, list, writes, reads, lists, rows, aliases };
+  const renew = (ownerId, token, body) => call(ownerId, "POST", "", body, { renew: token });
+  return { kv, call, list, renew, writes, reads, lists, rows, aliases };
 }
 
 const trip = (id, title) => ({ version: 1, createdAt: new Date().toISOString(), roadbook: { id, title, days: [] }, legs: {} });
@@ -60,7 +64,7 @@ test("parallel creates and saves keep each user's links independent and write on
   assert.deepEqual(lists, ["roadbook-share-content:alice:"]);
   assert.equal((await call("bob", "PUT", left.token, trip("fake", "discard"))).status, 404);
   assert.equal((await (await readPublicShare(kv, left.alias, aliases)).json()).snapshot.roadbook.title, "left updated");
-  await revokeUserShares(kv, "bob");
+  await revokeUserShares(kv, "bob", aliases);
   assert.equal((await readPublicShare(kv, other.token)).status, 404);
   assert.equal((await readPublicShare(kv, left.token)).status, 200);
 });
@@ -137,15 +141,16 @@ test("a failed publication cleans up and retries; two owners concurrently claimi
 });
 
 test("legacy snapshots whose old index stamp was not renewed remain readable while their KV value exists", async () => {
-  const { kv, call } = setup();
+  const { kv, call, renew, aliases } = setup();
   const token = "legacy-token-still-valid";
   const snapshot = trip("trip", "renewed");
   await kv.put("roadbook-shares:index", JSON.stringify([{ token, alias: "renewed", ownerId: "alice", createdAt: snapshot.createdAt,
     expiresAt: "2020-01-01T00:00:00Z", roadbookId: "trip", roadbookTitle: "renewed" }]));
   await kv.put("roadbook-share:" + token, JSON.stringify(snapshot));
+  assert.equal((await renew("alice", token, { duration: "1y", snapshot: trip("trip", "draft") })).status, 409);
   assert.equal((await readPublicShare(kv, "renewed")).status, 200);
   assert.equal((await call("alice", "PUT", token, snapshot)).status, 200);
-  await revokeUserShares(kv, "alice");
+  await revokeUserShares(kv, "alice", aliases);
   assert.equal((await readPublicShare(kv, token)).status, 404);
 });
 
@@ -310,7 +315,7 @@ test("expired new publications retain only their last explicit binding and can b
 });
 
 test("failed publication leaves no receipt, and account cleanup removes expired and hidden receipts", async () => {
-  const { kv, call, list, rows } = setup();
+  const { kv, call, list, rows, aliases } = setup();
   const realPut = kv.put;
   kv.put = async (...args) => {
     if (args[0].startsWith("roadbook-share-history:")) throw new Error("quota exceeded");
@@ -325,10 +330,232 @@ test("failed publication leaves no receipt, and account cleanup removes expired 
   await kv.delete("roadbook-share-content:owner:" + token);
   const receiptKey = "roadbook-share-history:owner:" + token;
   const receipt = rows.get(receiptKey);
-  await revokeUserShares(kv, "owner");
+  await revokeUserShares(kv, "owner", aliases);
   assert.equal(rows.has(receiptKey), false);
   rows.set(receiptKey, receipt); // Simulate a stale in-flight rebind after deletion.
   assert.deepEqual(await list("owner", { history: "1" }), []);
-  await revokeUserShares(kv, "owner");
+  await revokeUserShares(kv, "owner", aliases);
   assert.equal(rows.has(receiptKey), false);
+});
+
+const expiredLegacy = (fields = {}) => ({
+  token: "historic-share-123456", alias: "旧行程", roadbookId: "trip", roadbookTitle: "旧路线",
+  createdAt: "2020-01-01T00:00:00.000Z", expiresAt: "2020-01-31T00:00:00.000Z", ...fields,
+});
+
+for (const [duration, start, end] of [
+  ["30d", "2027-01-31T12:34:56Z", "2027-03-02T12:34:56Z"],
+  ["3m", "2027-11-30T12:34:56Z", "2028-02-29T12:34:56Z"],
+  ["6m", "2027-08-31T12:34:56Z", "2028-02-29T12:34:56Z"],
+  ["1y", "2028-02-29T12:34:56Z", "2029-02-28T12:34:56Z"],
+  // 00:15 on January 31 in China renews until 00:15 on April 30.
+  ["3m", "2027-01-30T16:15:00Z", "2027-04-29T16:15:00Z"],
+]) {
+  test(`renewing a legacy URL for ${duration} from ${start} uses the requested calendar term`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.parse(start) });
+    const { kv, renew, list, aliases, call } = setup();
+    // Some missing snapshots had been marked permanent, despite no remaining public data.
+    const old = expiredLegacy({ permanent: duration === "1y" });
+    await kv.put("roadbook-shares:index", JSON.stringify([old]));
+    const snapshot = trip("trip", "当前可编辑路线");
+    const response = await renew("u_admin", old.token, { duration, snapshot });
+    assert.equal(response.status, 200);
+    const { link } = await response.json();
+    assert.equal(link.token, old.token);
+    assert.equal(link.alias, old.alias);
+    assert.equal(link.createdAt, old.createdAt);
+    assert.equal(link.expiresAt, new Date(end).toISOString());
+    assert.ok(!link.permanent && !link.unavailable);
+    for (const ref of [old.alias, old.token]) {
+      assert.deepEqual((await (await readPublicShare(kv, ref, aliases)).json()).snapshot, snapshot);
+    }
+    const edited = trip("trip", "续期后更新");
+    assert.ok((await call("u_admin", "PUT", old.token, edited)).ok);
+    assert.deepEqual((await (await readPublicShare(kv, old.alias, aliases)).json()).snapshot, edited);
+    const [listed] = await list("u_admin", { history: "1" });
+    assert.equal(listed.expiresAt, link.expiresAt);
+    assert.equal(listed.roadbookTitle, edited.roadbook.title);
+    t.mock.timers.setTime(Date.parse(link.expiresAt));
+    assert.equal((await readPublicShare(kv, old.token, aliases)).status, 404);
+    assert.deepEqual(await list("u_admin", { roadbookId: old.roadbookId }), []);
+  });
+}
+
+test("a new share can be renewed after KV expiry; retrying from an old tab never adds a second term", async (t) => {
+  const initial = Date.parse("2027-06-01T12:00:00Z");
+  t.mock.timers.enable({ apis: ["Date"], now: initial });
+  const { kv, call, renew, aliases } = setup();
+  const saved = trip("source", "起初版本");
+  const { token, alias } = await (await call("owner", "POST", "", { alias: "retained", snapshot: saved })).json();
+  const fallback = trip("source", "当前原稿");
+  const body = { duration: "30d", snapshot: fallback };
+  assert.equal((await renew("owner", token, body)).status, 409);
+  t.mock.timers.setTime(initial + 31 * 86400000);
+  assert.equal((await readPublicShare(kv, alias, aliases)).status, 404);
+  const first = await renew("owner", token, body);
+  assert.equal(first.status, 200);
+  const { link } = await first.json();
+  assert.equal(link.roadbookTitle, fallback.roadbook.title);
+  t.mock.timers.setTime(Date.now() + 2 * 86400000);
+  const retry = await renew("owner", token, { ...body, snapshot: saved });
+  assert.equal(retry.status, 200);
+  assert.equal((await retry.json()).link.expiresAt, link.expiresAt);
+  assert.deepEqual((await (await readPublicShare(kv, alias, aliases)).json()).snapshot, fallback);
+
+  const copy = trip("imported-copy", "独立编辑的副本");
+  assert.ok((await call("owner", "PUT", token, copy, { relink: "1" })).ok);
+  t.mock.timers.setTime(Date.parse(link.expiresAt) + 86400000);
+  assert.equal((await renew("owner", token, body)).status, 409);
+  const renewedCopy = await renew("owner", token, { duration: "6m", snapshot: copy });
+  assert.equal(renewedCopy.status, 200);
+  assert.deepEqual((await (await readPublicShare(kv, alias, aliases)).json()).snapshot, copy);
+});
+
+test("renewal prefers a surviving owner-scoped snapshot to a newer browser draft", async () => {
+  const { kv, renew, aliases } = setup();
+  const old = expiredLegacy({ ownerId: "alice" });
+  await kv.put("roadbook-shares:index", JSON.stringify([old]));
+  const retained = trip(old.roadbookId, "原分享快照");
+  await kv.put("roadbook-share-content:alice:" + old.token, JSON.stringify(retained));
+  const res = await renew("alice", old.token, { duration: "3m", snapshot: trip(old.roadbookId, "未发布修改") });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).link.roadbookTitle, retained.roadbook.title);
+  assert.deepEqual((await (await readPublicShare(kv, old.alias, aliases)).json()).snapshot, retained);
+});
+
+test("missing sources, wrong owners, invalid terms and revoked records cannot publish a share", async () => {
+  const { kv, call, renew, aliases, writes } = setup();
+  const old = expiredLegacy({ ownerId: "alice" });
+  const revoked = expiredLegacy({ token: "revoked-legacy-222", alias: "撤销过", ownerId: "alice", revoked: true });
+  await kv.put("roadbook-shares:index", JSON.stringify([old, revoked]));
+  writes.length = 0;
+  const snapshot = trip(old.roadbookId, "原稿");
+  assert.equal((await renew("bob", old.token, { duration: "30d", snapshot })).status, 404);
+  assert.equal((await renew("alice", revoked.token, { duration: "30d", snapshot })).status, 404);
+  assert.equal((await renew("alice", "never-issued-token", { duration: "30d", snapshot })).status, 404);
+  assert.equal((await renew("alice", old.token, { duration: "forever", snapshot })).status, 400);
+  assert.equal((await renew("alice", old.token, { duration: "3m" })).status, 409);
+  assert.ok(!(await renew("alice", old.token, { duration: "30d", snapshot: trip("unrelated", "另一条路线") })).ok);
+  assert.deepEqual(writes, []);
+  assert.equal((await readPublicShare(kv, old.token, aliases)).status, 404);
+
+  assert.ok((await call("alice", "DELETE", old.token)).ok);
+  // Model an edge that can still read the old index before the KV tombstone arrives.
+  await kv.delete("roadbook-share-content:alice:" + old.token + ":revoked");
+  assert.equal((await renew("alice", old.token, { duration: "30d", snapshot })).status, 404);
+  assert.equal((await readPublicShare(kv, old.alias, aliases)).status, 404);
+});
+
+test("interrupted renewal leaves the old URL closed until a successful retry", async () => {
+  const { kv, renew, aliases } = setup();
+  const old = expiredLegacy();
+  await kv.put("roadbook-shares:index", JSON.stringify([old]));
+  const put = kv.put;
+  kv.put = async (key, ...rest) => {
+    if (key === "roadbook-share:" + old.token) throw new Error("quota exceeded");
+    return put(key, ...rest);
+  };
+  const body = { duration: "6m", snapshot: trip(old.roadbookId, "恢复") };
+  assert.equal((await renew("u_admin", old.token, body)).status, 503);
+  assert.equal((await readPublicShare(kv, old.token, aliases)).status, 404);
+  kv.put = put;
+  assert.equal((await renew("u_admin", old.token, body)).status, 200);
+  assert.deepEqual((await (await readPublicShare(kv, old.alias, aliases)).json()).snapshot, body.snapshot);
+});
+
+test("removing an interrupted renewal erases its staged snapshot", async () => {
+  const { kv, rows, renew, call } = setup();
+  const old = expiredLegacy();
+  await kv.put("roadbook-shares:index", JSON.stringify([old]));
+  const put = kv.put;
+  kv.put = async (key, ...args) => {
+    if (key.startsWith("roadbook-share-history:")) throw new Error("quota exceeded");
+    return put(key, ...args);
+  };
+  const body = { duration: "6m", snapshot: trip(old.roadbookId, "暂存原稿") };
+  assert.equal((await renew("u_admin", old.token, body)).status, 503);
+  const prefix = "roadbook-share-content:u_admin:" + old.token;
+  const staged = [...rows.keys()].filter((key) => key.startsWith(prefix));
+  assert.equal(staged.length, 1);
+  assert.equal((await readPublicShare(kv, old.token)).status, 404);
+  kv.put = put;
+  assert.ok((await call("u_admin", "DELETE", old.token)).ok);
+  assert.equal(rows.has(staged[0]), false);
+  assert.equal((await renew("u_admin", old.token, body)).status, 404);
+});
+
+test("renewal preserves the original destination of an alias already claimed by another link", async () => {
+  const { kv, call, renew, aliases } = setup();
+  const old = expiredLegacy();
+  const published = trip("another-book", "另一条有效分享");
+  const winner = await call("other-owner", "POST", "", { alias: old.alias, snapshot: published });
+  assert.equal(winner.status, 200);
+  await kv.put("roadbook-shares:index", JSON.stringify([old]));
+  const renewal = await renew("u_admin", old.token, { duration: "1y", snapshot: trip(old.roadbookId, "原稿") });
+  assert.equal(renewal.status, 409);
+  assert.equal((await renewal.json()).error, "share_alias_conflict");
+  assert.equal((await readPublicShare(kv, old.token, aliases)).status, 404);
+  assert.deepEqual((await (await readPublicShare(kv, old.alias, aliases)).json()).snapshot, published);
+});
+
+test("an overlapping renewal and removal leave both the original token and alias revoked", { timeout: 5000 }, async () => {
+  const { kv, renew, aliases, call, list } = setup();
+  const old = expiredLegacy();
+  await kv.put("roadbook-shares:index", JSON.stringify([old]));
+  const put = kv.put;
+  const writing = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  kv.put = async (key, ...rest) => {
+    if (key === "roadbook-share:" + old.token) { writing.resolve(); await resume.promise; }
+    return put(key, ...rest);
+  };
+  const body = { duration: "1y", snapshot: trip(old.roadbookId, "恢复") };
+  const renewal = renew("u_admin", old.token, body);
+  await writing.promise;
+  const removal = call("u_admin", "DELETE", old.token);
+  // Let the concurrent DELETE reach its handler while the renewal is paused.
+  await new Promise((resolve) => setImmediate(resolve));
+  resume.resolve();
+  const [, deleted] = await Promise.all([renewal, removal]);
+  assert.ok(deleted.ok);
+  for (const ref of [old.token, old.alias]) assert.equal((await readPublicShare(kv, ref, aliases)).status, 404);
+  assert.deepEqual(await list("u_admin", { history: "1" }), []);
+  assert.equal((await renew("u_admin", old.token, body)).status, 404);
+});
+
+test("a save started before expiry cannot replace the renewed snapshot or shorten its lifetime", { timeout: 5000 }, async (t) => {
+  const initial = Date.parse("2028-01-03T12:00:00Z");
+  t.mock.timers.enable({ apis: ["Date"], now: initial });
+  const { kv, call, renew, aliases, list } = setup();
+  const original = trip("trip", "初次分享");
+  const { token, alias } = await (await call("owner", "POST", "", { alias: "late-save", snapshot: original })).json();
+  const oldDraft = trip("trip", "过期前尚未完成的保存");
+  const renewedSnapshot = trip("trip", "续期选中的版本");
+  const originalPut = kv.put;
+  const writing = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  kv.put = async (key, value, options) => {
+    if (value === JSON.stringify(oldDraft)) { writing.resolve(); await resume.promise; }
+    return originalPut(key, value, options);
+  };
+  const saving = call("owner", "PUT", token, oldDraft);
+  await writing.promise;
+  t.mock.timers.setTime(initial + 31 * 86400000);
+  let renewal;
+  try {
+    renewal = await renew("owner", token, { duration: "1y", snapshot: renewedSnapshot });
+  } finally {
+    resume.resolve();
+    await saving;
+  }
+  assert.equal(renewal.status, 200);
+  const { link } = await renewal.json();
+  // Give the old generation a chance to expire, including KV's 60 second TTL floor.
+  t.mock.timers.setTime(Date.now() + 86400000);
+  for (const ref of [token, alias]) {
+    assert.deepEqual((await (await readPublicShare(kv, ref, aliases)).json()).snapshot, renewedSnapshot);
+  }
+  const [listed] = await list("owner", { roadbookId: "trip" });
+  assert.equal(listed.expiresAt, link.expiresAt);
+  assert.equal(listed.roadbookTitle, renewedSnapshot.roadbook.title);
 });
