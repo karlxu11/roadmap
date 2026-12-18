@@ -121,7 +121,7 @@ export function totalRecordedMetric(legs: (MapMetric | undefined)[], key: keyof 
   return total;
 }
 
-export function legCacheKey(from: RouteStop, to: RouteStop) {
+export function legCacheKey(from: Pick<RouteStop, "lng" | "lat">, to: Pick<RouteStop, "lng" | "lat">) {
   return `${from.lng.toFixed(6)},${from.lat.toFixed(6)}>${to.lng.toFixed(6)},${to.lat.toFixed(6)}|policy:0`;
 }
 

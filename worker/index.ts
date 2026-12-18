@@ -7,6 +7,7 @@ import { isNavigableShareStop } from "../app/share-routes";
 import { copyAdminRoadbook, deleteAdminCopy, includeAdminCopies, isAdminCopyId, saveAdminCopyEdits } from "./admin-roadbook-copy";
 import { deletePrivateRoadbookMap, isSavedRoadbookMap, mapTargetsBook, matchesMapBook, ownerMapPrefix, savePrivateRoadbookMap } from "./private-roadbook-map";
 import { manageShares, readArchivedRoadbookMap, readPublicShare, revokeUserShares, sharePageAvailable } from "./shares";
+import { nioStations } from "./nio-stations";
 import { inputTipsToPois, rankAmapPois } from "./amap-search";
 import { extractHighwayPath, rankRouteServiceAreas, sampleRouteSearchPoints } from "./service-areas";
 export { ShareAlias } from "./share-alias";
@@ -1052,6 +1053,11 @@ const worker = {
       await writeSession(env, getCookie(request, SESSION_COOKIE)!, nextUser);
       currentUser = nextUser;
       return Response.json({ ok: true, jsKey: nextUser.amap.jsKey, securityCode: nextUser.amap.securityCode, webKey: nextUser.amap.webKey }, { headers: { "Cache-Control": "no-store" } });
+    }
+
+    if (url.pathname === "/api/nio/swap-stations" && request.method === "GET") {
+      return nioStations(env.ROADBOOK_KV ?? env.ASSETS, amapCacheScope(currentUser),
+        url.searchParams.get("location"), getAmapCredentials(env, currentUser).webKey);
     }
 
     if (url.pathname === "/api/amap/route" && request.method === "GET") {

@@ -14,10 +14,13 @@ import { inlineShareUrl, publishShare } from "./share-url";
 import { fillMissingShareRoutes, hasDetailedSharePath, isNavigableShareStop, shareRouteCoverage } from "./share-routes";
 import { cachedRoadbookMap, editorDayPaths, hydrateRecordedMap, legCacheKey, mergeCachedLeg, planShareRoutes, recordedDayPaths, routeCacheKey, sampleRoutePath, totalRecordedMetric, type CachedLeg } from "./prepare-share-routes";
 import { mergeShareHistory, renewalDurations, shareAvailability, shareManagementRows, type CloudShareLink, type RenewalDuration, type ShareLink } from "./share-management";
+import { SwapDialog } from "./swap-dialog";
+import { isNioSwap, swapRouteUrl, type SwapStation } from "./nio";
+import { insertSwaps, type SwapPlan } from "./swap-planner";
 import { normalizedStayMinutes } from "./stay-time";
 import { collectPrintLegs, preparePrintMetrics, readPrintMetrics, type PrintMetric } from "./print-metrics";
 
-type StopKind = "出发" | "途经" | "住宿" | "景点";
+type StopKind = "出发" | "途经" | "住宿" | "景点" | "换电";
 
 type Stop = {
   id: string;
@@ -30,6 +33,7 @@ type Stop = {
   stayMinutes?: number;
   note?: string;
 };
+type Coordinates = Pick<Stop, "lng" | "lat">;
 type MapMarkerStop = Stop & { mapLabel?: string };
 
 type DayPlan = {
@@ -47,6 +51,7 @@ type Roadbook = {
   region: string;
   updated: string;
   startDate?: string;
+  nioSwapPlanning?: true;
   days: DayPlan[];
 };
 type PrintPayload = { roadbook: Roadbook; metrics: Record<string, PrintMetric> };
@@ -271,7 +276,7 @@ function routePathFromResult(route?: AMapDrivingRoute) {
 
 class ManualRouteFailure extends Error {}
 
-async function fetchRouteLeg(stop: Stop, destination: Stop, includePath: boolean) {
+async function fetchRouteLeg(stop: Coordinates, destination: Coordinates, includePath: boolean) {
   const requestWithJsApi = () => new Promise<CachedLeg | null>((resolve) => {
     if (!window.AMap?.Driving) {
       resolve(null);
@@ -336,7 +341,7 @@ async function fetchRouteLeg(stop: Stop, destination: Stop, includePath: boolean
   }
 }
 
-function requestRouteLeg(stop: Stop, destination: Stop, key: string, pendingLegs: Map<string, Promise<CachedLeg | null>>, errors: RouteCache["errors"], includePath = false) {
+function requestRouteLeg(stop: Coordinates, destination: Coordinates, key: string, pendingLegs: Map<string, Promise<CachedLeg | null>>, errors: RouteCache["errors"], includePath = false) {
   const pendingKey = `${key}|path:${includePath ? "1" : "0"}`;
   const pending = pendingLegs.get(pendingKey);
   if (pending) return pending;
@@ -482,8 +487,8 @@ function normalizeStoredStop(value: unknown): Stop | null {
   const lat = typeof raw.lat === "number" ? raw.lat : Number(raw.lat);
   const lng = typeof raw.lng === "number" ? raw.lng : Number(raw.lng);
   if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
-  const kind: StopKind = raw.kind === "出发" || raw.kind === "途经" || raw.kind === "住宿" || raw.kind === "景点" ? raw.kind : "景点";
-  const stayMinutes = normalizedStayMinutes(raw.stayMinutes);
+  const kind: StopKind = raw.kind === "出发" || raw.kind === "途经" || raw.kind === "住宿" || raw.kind === "景点" || raw.kind === "换电" ? raw.kind : "景点";
+  const stayMinutes = normalizedStayMinutes(raw.stayMinutes, kind === "换电");
   return {
     id: typeof raw.id === "string" && raw.id.trim() ? raw.id : uid("stop"),
     name: typeof raw.name === "string" && raw.name.trim() ? raw.name : "未命名地点",
@@ -521,6 +526,7 @@ function normalizeStoredRoadbook(value: unknown): Roadbook | null {
     description: typeof raw.description === "string" ? raw.description : "一段新的旅程",
     region: typeof raw.region === "string" ? raw.region : "自定义行程",
     updated: typeof raw.updated === "string" ? raw.updated : "刚刚更新",
+    ...(raw.nioSwapPlanning === true ? { nioSwapPlanning: true } : {}),
     ...(typeof raw.startDate === "string" ? { startDate: raw.startDate } : {}),
     days: days.length ? days : [fallbackDay()],
   };
@@ -738,6 +744,7 @@ function makeNewRoadbook(title: string, description: string): Roadbook {
     description: description.trim() || "一段新的旅程",
     region: "自定义行程",
     updated: "刚刚创建",
+    nioSwapPlanning: true,
     startDate: formatCalendarDate(startDate),
     days: [firstDay],
   };
@@ -857,12 +864,20 @@ const STAY_OPTIONS = [
 ] as const;
 
 function stopStayMinutes(stop: Stop) {
-  return stop.kind === "出发" ? 0 : normalizedStayMinutes(stop.stayMinutes);
+  return stop.kind === "出发" ? 0 : normalizedStayMinutes(stop.stayMinutes, stop.kind === "换电");
 }
 
-function stayOptionsFor(minutes: number) {
-  if (STAY_OPTIONS.some((option) => option.minutes === minutes)) return STAY_OPTIONS;
-  return [...STAY_OPTIONS, { minutes, label: formatStayLabel(minutes) }];
+const SWAP_STAY_OPTIONS = [
+  STAY_OPTIONS[0],
+  ...[5, 10, 15, 20].map(minutes => ({ minutes, label: formatStayLabel(minutes) })),
+  ...STAY_OPTIONS.slice(1),
+];
+
+function stayOptionsFor(stop: Stop) {
+  const minutes = stopStayMinutes(stop);
+  const options = stop.kind === "换电" ? SWAP_STAY_OPTIONS : STAY_OPTIONS;
+  if (options.some((option) => option.minutes === minutes)) return options;
+  return [...options, { minutes, label: formatStayLabel(minutes) }];
 }
 
 function formatStayLabel(minutes: number) {
@@ -904,6 +919,8 @@ function addDurationToClock(clock: string, seconds: number) {
 }
 
 function amapNavigationUrl(stops: Stop[]) {
+  const swapUrl = swapRouteUrl(stops);
+  if (swapUrl) return swapUrl;
   if (stops.length < 2) return "https://www.amap.com/";
   const start = stops[0];
   const end = stops.at(-1)!;
@@ -986,6 +1003,7 @@ export default function Home() {
   const [isLoadingAdminUsers, setIsLoadingAdminUsers] = useState(false);
   const [adminUsersError, setAdminUsersError] = useState("");
   const [deletingAdminUserId, setDeletingAdminUserId] = useState<string | null>(null);
+  const [showSwapPlanner, setShowSwapPlanner] = useState(false);
   const [showAddPlace, setShowAddPlace] = useState(false);
   const [editingStopId, setEditingStopId] = useState<string | null>(null);
   const [showLibrary, setShowLibrary] = useState(false);
@@ -2213,8 +2231,7 @@ export default function Home() {
   }
 
   function updateStayMinutes(stopId: string, minutes: number) {
-    const stayMinutes = normalizedStayMinutes(minutes);
-    updateStop(stopId, (stop) => stayMinutes ? { ...stop, stayMinutes } : { ...stop, stayMinutes: undefined });
+    updateStop(stopId, (stop) => ({ ...stop, stayMinutes: normalizedStayMinutes(minutes, stop.kind === "换电") || undefined }));
   }
 
   function updateRoadbookStartDate(value: string) {
@@ -2282,6 +2299,34 @@ export default function Home() {
       [stops[index], stops[nextIndex]] = [stops[nextIndex], stops[index]];
       return { ...day, stops };
     });
+  }
+
+  async function swapRoute(from: SwapStation, to: SwapStation) {
+    const key = legCacheKey(from, to);
+    const cache = routeCacheRef.current;
+    const previous = cache.legs[key];
+    if (isFreshCachedLeg(previous) && hasDrawableRoutePath(previous.path)) return previous;
+    const next = await requestRouteLeg(from, to, key, pendingLegsRef.current, cache.errors, true);
+    return next ? mergeCachedLeg(previous, next) : isFreshCachedLeg(previous) ? previous : null;
+  }
+
+  function applySwapPlan(plan: SwapPlan, minutes: number, routes: Map<string, CachedLeg>) {
+    if (readOnly || !activeRoadbook.nioSwapPlanning || !plan.additions.length) return;
+    const stops = insertSwaps<Stop>(selectedDay.stops, plan.additions, station => ({
+      ...station, id: uid("swap"), kind: "换电", duration: "蔚来换电站", stayMinutes: minutes,
+    }));
+    // Keep only legs used by the accepted itinerary, never rejected alternatives.
+    const cache = routeCacheRef.current;
+    stops.slice(1).forEach((to, i) => {
+      const key = legCacheKey(stops[i], to);
+      const leg = routes.get(key);
+      if (leg) cache.legs[key] = leg;
+    });
+    scheduleRouteCacheSave();
+    setRouteCacheLegs({ ...cache.legs });
+    updateSelectedDay(day => ({ ...day, stops }));
+    setShowSwapPlanner(false);
+    flash(`已加入 ${plan.additions.length} 个蔚来换电站，每站停留 ${minutes} 分钟`);
   }
 
   function insertServiceArea(afterStopId: string, area: RouteServiceArea) {
@@ -2485,15 +2530,18 @@ export default function Home() {
     const editingStop = editingStopId ? selectedDay.stops.find((stop) => stop.id === editingStopId) : undefined;
     const fallback = editingStop ?? selectedDay.stops.at(-1);
     const isFirstStop = !editingStop && selectedDay.stops.length === 0;
+    const isDeparture = isFirstStop || editingStop?.kind === "出发";
+    const swap = activeRoadbook.nioSwapPlanning && !isDeparture && isNioSwap(result.name);
+    const replacingSwap = editingStop?.kind === "换电" && !swap;
     const stop: Stop = {
       id: editingStop?.id ?? uid("stop"),
       name: result.name,
       area: result.address || "已添加地点",
-      kind: editingStop?.kind ?? (isFirstStop ? "出发" : "景点"),
+      kind: swap ? "换电" : replacingSwap ? "途经" : editingStop?.kind ?? (isFirstStop ? "出发" : "景点"),
       lat: result.location?.lat ?? fallback?.lat ?? 30.657,
       lng: result.location?.lng ?? fallback?.lng ?? 104.066,
-      duration: editingStop?.duration ?? (isFirstStop ? "09:00 出发" : "待安排"),
-      ...(editingStop && stopStayMinutes(editingStop) ? { stayMinutes: stopStayMinutes(editingStop) } : {}),
+      duration: swap ? "蔚来换电站" : replacingSwap ? "待安排" : editingStop?.duration ?? (isFirstStop ? "09:00 出发" : "待安排"),
+      ...(!replacingSwap && editingStop && stopStayMinutes(editingStop) ? { stayMinutes: stopStayMinutes(editingStop) } : {}),
       ...(editingStop?.note ? { note: editingStop.note } : {}),
     };
     const replacingId = editingStop?.id;
@@ -3078,11 +3126,24 @@ export default function Home() {
           <div className="stats-strip"><div className="date-stat"><span className="stat-label">当日日期</span><input className="departure-date" readOnly={readOnly} disabled={readOnly} type="date" value={selectedDayDateValue} aria-label={readOnly ? "当日日期" : "修改当日日期"} onInput={(event) => updateSelectedDayDate(event.currentTarget.value)} /></div><div><span className="stat-label">总里程</span><strong>{routeDistance}</strong></div><div><span className="stat-label">预计驾驶</span><strong>{routeDuration}</strong></div><div><span className="stat-label">游玩停留</span><strong>{dayStaySeconds ? formatDuration(dayStaySeconds) : "未安排"}</strong></div><div><span className="stat-label">预计结束</span><strong>{dayEndTime || "待规划"}</strong></div><div><span className="stat-label">当日高速费</span><strong>{routeSummary?.tolls !== undefined ? formatTolls(routeSummary.tolls) : readOnly ? "未记录" : selectedDayHasRouteError ? "正在重试…" : amapLoaded ? "计算中…" : "待获取"}</strong></div><div className="cumulative-toll-stat"><span className="stat-label">截至当前累计高速费</span><button className="cumulative-toll-button" type="button" onClick={() => setShowCumulativeTolls(true)} aria-haspopup="dialog">{cumulativeTollsComplete ? `${formatTolls(cumulativeTollsAmount)} · 查看` : readOnly ? "未记录 · 查看" : selectedDayHasRouteError ? "正在重试… · 查看" : amapLoaded ? "计算中…" : "点击计算"}</button></div><div className="cumulative-distance-stat"><span className="stat-label">截至当前累计总里程</span><strong>{cumulativeDistanceSummary.complete ? formatKilometers(cumulativeDistanceSummary.distance) : readOnly ? "未完整记录" : selectedDayHasRouteError ? "正在重试…" : amapLoaded ? "计算中…" : "待连接高德"}</strong></div></div>
 
           <div className="stops-section">
-            <div className="section-heading"><div><div className="eyebrow">DAY {String(days.findIndex((day) => day.id === selectedDayId) + 1).padStart(2, "0")} / TIMELINE</div><h2>这一天，去哪里</h2></div><span className="section-note">{adminReader ? "行程以云端原稿为准" : readOnly ? "路径、费用和时间以分享时记录为准" : "拖动顺序也可以，先把想去的地方放进来"}</span></div>
+            <div className="section-heading">
+              <div><div className="eyebrow">DAY {String(selectedDayIndex + 1).padStart(2, "0")} / TIMELINE</div><h2>这一天，去哪里</h2></div>
+              {readOnly || !activeRoadbook.nioSwapPlanning ?
+                <span className="section-note">{adminReader ? "行程以云端原稿为准" : readOnly ? "路径、费用和时间以分享时记录为准" : "拖动顺序也可以，先把想去的地方放进来"}</span> :
+                <button className="swap-trigger" type="button" aria-haspopup="dialog"
+                  disabled={!ownerMapReady || storageStatus === "loading" || selectedDay.stops.length < 2 || !selectedDay.stops.every(isNavigableShareStop)}
+                  title={selectedDay.stops.length < 2 ? "先添加出发点和目的地" : "按当天驾驶路线安排换电站"}
+                  onClick={() => setShowSwapPlanner(true)}>
+                  <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" strokeLinecap="round">
+                    <rect x="2" y="6" width="18" height="12" rx="3" /><path d="M22.5 10v4M12 9l-3 3h4l-3 3" />
+                  </svg>蔚来换电规划
+                </button>}
+            </div>
             <div className="timeline">
               {selectedDay.stops.length === 0 && <div className="empty-day-state"><span>⌖</span><strong>这一天还没有地点</strong>{!readOnly && <p>先添加一个出发点，再继续安排当天行程。</p>}{!readOnly && <button className="primary-button" type="button" onClick={() => openPlaceSearch()}>＋ 添加第一个地点</button>}</div>}
               {selectedDay.stops.map((stop, index) => {
                 const destination = selectedDay.stops[index + 1];
+                const swap = stop.kind === "换电";
                 const serviceAreaKey = destination ? legCacheKey(stop, destination) : "";
                 const serviceAreaState = serviceAreaKey ? serviceAreaLegs[serviceAreaKey] : undefined;
                 const hideNonHighwayLeg = serviceAreaState?.status === "ready" && !serviceAreaState.highway;
@@ -3097,11 +3158,11 @@ export default function Home() {
                           <h3>{stop.name}</h3>
                           {index < selectedDay.stops.length - 1 && <div className="leg-summary"><span>↘</span>{displayLegMetrics[stop.id]?.status === "loading" ? "正在计算路线…" : adminReader && displayLegMetrics[stop.id] ? formatRecordedLeg(displayLegMetrics[stop.id]) : displayLegMetrics[stop.id]?.status === "ready" ? <>约 {formatDistance(displayLegMetrics[stop.id].distance)} · {formatDuration(displayLegMetrics[stop.id].duration)}</> : adminReader ? "该路段未记录" : readOnly ? "分享时未记录该路段" : "路线距离待加载"}</div>}
                         </> : <div className="stop-destination-line">
-                          <span className={`kind-pill ${stop.kind === "住宿" ? "green" : ""}`}>{stop.kind}</span>
+                          <span className={`kind-pill ${stop.kind === "住宿" || swap ? "green" : ""}`}>{stop.kind}</span>
                           <h3 className="stop-inline-name">{stop.name}</h3>
                           <div className="stop-time-row">
                             {stopArrivalTimes[index] && <span className="stop-arrival">预计 {stopArrivalTimes[index]} 到达</span>}
-                            {readOnly ? (stopStayMinutes(stop) > 0 && <span className="stop-stay">停留 {formatStayLabel(stopStayMinutes(stop))}</span>) : <label className="stay-control"><span>停留</span><select className="stay-time" value={stopStayMinutes(stop)} aria-label={`修改${stop.name}停留时间`} onChange={(event) => updateStayMinutes(stop.id, Number(event.target.value))}>{stayOptionsFor(stopStayMinutes(stop)).map((option) => <option key={option.minutes} value={option.minutes}>{option.label}</option>)}</select></label>}
+                            {readOnly ? (stopStayMinutes(stop) > 0 && <span className="stop-stay">停留 {formatStayLabel(stopStayMinutes(stop))}</span>) : <label className="stay-control"><span>停留</span><select className="stay-time" value={stopStayMinutes(stop)} aria-label={`修改${stop.name}停留时间`} onChange={(event) => updateStayMinutes(stop.id, Number(event.target.value))}>{stayOptionsFor(stop).map((option) => <option key={option.minutes} value={option.minutes}>{option.label}</option>)}</select></label>}
                             {stopStayMinutes(stop) > 0 && stopLeaveTimes[index] && <span className="stop-leave">{stopLeaveTimes[index]} 离开</span>}
                           </div>
                           {index < selectedDay.stops.length - 1 && <div className="leg-summary"><span>↘</span>{displayLegMetrics[stop.id]?.status === "loading" ? "正在计算路线…" : adminReader && displayLegMetrics[stop.id] ? formatRecordedLeg(displayLegMetrics[stop.id]) : displayLegMetrics[stop.id]?.status === "ready" ? <>约 {formatDistance(displayLegMetrics[stop.id].distance)} · {formatDuration(displayLegMetrics[stop.id].duration)}</> : adminReader ? "该路段未记录" : readOnly ? "分享时未记录该路段" : "路线距离待加载"}</div>}
@@ -3162,6 +3223,12 @@ export default function Home() {
       {showAdminUsers && <AdminUsersModal users={adminUsers} isLoading={isLoadingAdminUsers} error={adminUsersError} deletingUserId={deletingAdminUserId} onClose={() => setShowAdminUsers(false)} onRefresh={() => void loadAdminUsers()} onDelete={(user) => void deleteAdminUser(user)} />}
       {showAddPlace && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && closePlaceSearch()}><div className="modal-card add-modal"><div className="modal-head"><div><span className="eyebrow">{editingStopId ? "EDIT A PLACE" : "ADD A PLACE"}</span><h2>{editingStopId ? "修改这个地点" : "把想去的地方放进来"}</h2></div><button type="button" className="modal-close" onClick={closePlaceSearch}>×</button></div><div className="search-box"><span>⌕</span><input value={query} placeholder="搜索景点、餐厅或酒店" onChange={(event) => { setQuery(event.target.value); schedulePlaceSearch(event.target.value); }} onKeyDown={(event) => event.key === "Enter" && (event.preventDefault(), searchPlacesImmediately(event.currentTarget.value))} /><button type="button" onClick={() => searchPlacesImmediately()}>搜索</button></div><div className="search-results">{searchResults.length ? searchResults.map((result) => <button className="search-result" type="button" key={result.id} title={editingStopId ? "修改地点" : "添加地点"} aria-label={`${editingStopId ? "修改为" : "添加"}${result.name}`} onClick={() => addSearchResult(result)}><span className="result-pin">⌖</span><span><strong>{result.name}</strong><small>{formatSearchResultMeta(result)}</small></span><span className={`result-add ${editingStopId ? "edit-result-icon" : ""}`} aria-hidden="true">{editingStopId ? "✎" : "＋"}</span></button>) : <div className="empty-results"><span>⌖</span><p>{query ? "正在结合当前行程位置搜索，或按回车立即搜索" : editingStopId ? "搜索并选择新的地点" : "搜索一个地点，加入第 " + (days.findIndex((day) => day.id === selectedDayId) + 1) + " 天"}</p></div>}</div><div className="modal-foot">{editingStopId ? "选择搜索结果后会替换原地点，行程类型、出发时间和备注会保留。" : "搜索会结合当天行程位置、城市和全国结果，并优先显示名称最匹配的地点。"}</div></div></div>}
 
+      {showSwapPlanner && !readOnly && activeRoadbook.nioSwapPlanning && selectedDay.stops.length >= 2 && (
+        <SwapDialog key={JSON.stringify([storageScope, bookId, selectedDayRouteDependencyKey, selectedDay.stops.map(stop => stop.name)])}
+          stops={selectedDay.stops} day={selectedDayIndex + 1} getRoute={swapRoute}
+          storageKey={scopedStorageKey("roadbook-nio-v1", storageScope)}
+          onClose={() => setShowSwapPlanner(false)} onApply={applySwapPlan} />
+      )}
       {showCumulativeTolls && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && setShowCumulativeTolls(false)}><div className="modal-card cumulative-tolls-modal" role="dialog" aria-modal="true" aria-labelledby="cumulative-tolls-title"><div className="modal-head"><div><span className="eyebrow">TOLL CALCULATOR</span><h2 id="cumulative-tolls-title">截至第 {selectedDayIndex + 1} 天</h2></div><button type="button" className="modal-close" onClick={() => setShowCumulativeTolls(false)} aria-label="关闭累计高速费">×</button></div><p className="cumulative-tolls-lead">从 {days[0]?.date ?? "出发日"} 出发，累计计算到 {selectedDay.date} 的所有行程高速费。</p><div className="cumulative-tolls-total"><span>累计高速费</span><strong>{cumulativeTollsComplete ? formatTolls(cumulativeTollsAmount) : readOnly ? "未记录" : amapLoaded ? "正在计算…" : "待获取"}</strong></div><div className="cumulative-tolls-list">{cumulativeTollDays.map(({ day, complete, amount }, index) => <div className="cumulative-toll-row" key={day.id}><div><strong>第 {index + 1} 天 · {day.date}</strong><small>{day.title}</small></div><span>{complete ? formatTolls(amount) : readOnly ? "未记录" : amapLoaded ? "计算中…" : "待获取"}</span></div>)}</div>{!cumulativeTollsComplete && !readOnly && !amapLoaded && <div className="modal-foot">请先连接高德地图，路线规划完成后再次打开这里即可看到累计高速费。</div>}<div className="modal-actions"><button className="primary-button" type="button" onClick={() => setShowCumulativeTolls(false)}>知道了 <span>→</span></button></div></div></div>}
 
       {showSettings && <SettingsModal settings={settings} onClose={() => setShowSettings(false)} onSave={saveSettings} />}
@@ -3347,5 +3414,5 @@ function ShareManagerModal({ links, editableRoadbooks, loadState, importingShare
 
 function SettingsModal({ settings, onClose, onSave }: { settings: { jsKey: string; securityCode: string; webKey: string }; onClose: () => void; onSave: (settings: { jsKey: string; securityCode: string; webKey: string }) => void }) {
   const [draft, setDraft] = useState(settings);
-  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}><div className="modal-card settings-modal"><div className="modal-head"><div><span className="eyebrow">AMAP CONNECTION</span><h2>连接你的高德服务</h2></div><button type="button" className="modal-close" onClick={onClose}>×</button></div><p className="settings-lead">登录账号后，这 3 项凭据会保存到你的 Cloudflare KV 账号记录中，并只用于你的路书。Web 服务 Key 会由服务端调用，留空可保留已有配置。</p><label>Web 端（JS API）Key<input value={draft.jsKey} onChange={(event) => setDraft({ ...draft, jsKey: event.target.value })} placeholder="请输入 JS API Key" /></label><label>安全密钥 securityJsCode<input type="password" value={draft.securityCode} onChange={(event) => setDraft({ ...draft, securityCode: event.target.value })} placeholder="请输入安全密钥" /></label><label>Web 服务 Key <span className="optional">路线、地点搜索与服务区</span><input value={draft.webKey} onChange={(event) => setDraft({ ...draft, webKey: event.target.value })} placeholder="请输入 Web 服务 Key；留空保持原值" /></label><div className="settings-warning"><span>!</span><span>不要把 Key 提交到公开 Git 仓库。高德控制台建议为 JS API Key 设置当前站点域名白名单。</span></div><div className="modal-actions"><button className="ghost-button" type="button" onClick={onClose}>取消</button><button className="primary-button" type="button" onClick={() => onSave(draft)}>保存并连接 <span>→</span></button></div></div></div>;
+  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}><div className="modal-card settings-modal"><div className="modal-head"><div><span className="eyebrow">AMAP CONNECTION</span><h2>连接你的高德服务</h2></div><button type="button" className="modal-close" onClick={onClose}>×</button></div><p className="settings-lead">登录账号后，这 3 项凭据会保存到你的 Cloudflare KV 账号记录中，并只用于你的路书。Web 服务 Key 会由服务端调用，留空可保留已有配置。</p><label>Web 端（JS API）Key<input value={draft.jsKey} onChange={(event) => setDraft({ ...draft, jsKey: event.target.value })} placeholder="请输入 JS API Key" /></label><label>安全密钥 securityJsCode<input type="password" value={draft.securityCode} onChange={(event) => setDraft({ ...draft, securityCode: event.target.value })} placeholder="请输入安全密钥" /></label><label>Web 服务 Key <span className="optional">路线、地点搜索、服务区与换电站</span><input value={draft.webKey} onChange={(event) => setDraft({ ...draft, webKey: event.target.value })} placeholder="请输入 Web 服务 Key；留空保持原值" /></label><div className="settings-warning"><span>!</span><span>不要把 Key 提交到公开 Git 仓库。高德控制台建议为 JS API Key 设置当前站点域名白名单。</span></div><div className="modal-actions"><button className="ghost-button" type="button" onClick={onClose}>取消</button><button className="primary-button" type="button" onClick={() => onSave(draft)}>保存并连接 <span>→</span></button></div></div></div>;
 }

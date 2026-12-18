@@ -25,6 +25,7 @@ export type MergeRoadbook = {
   region: string;
   updated: string;
   startDate?: string;
+  nioSwapPlanning?: true;
   days: MergeDay[];
 };
 
@@ -113,6 +114,7 @@ function mergeRoadbook(local: MergeRoadbook, remote: MergeRoadbook, baseline?: M
     title: local.title,
     description: local.description,
     region: local.region,
+    ...(local.nioSwapPlanning ? { nioSwapPlanning: true } : {}),
     ...(local.startDate ? { startDate: local.startDate } : remote.startDate ? { startDate: remote.startDate } : {}),
     days: mergeOrdered(local.days, remote.days, (localDay, remoteDay) => mergeDay(localDay, remoteDay, baselineDays?.get(localDay.id), options), baseline?.days, options),
   };
