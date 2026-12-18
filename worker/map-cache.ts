@@ -8,7 +8,18 @@ export function readMapResult<T>(namespace: object, key: string): T | undefined 
   const entry = entries?.get(key);
   if (!entries || !entry) return undefined;
   entries.delete(key);
+  entries.set(key, entry);
+  // Expired entries stay (until LRU eviction) so callers can serve them
+  // stale-if-error instead of failing when the upstream is down.
   if (entry.expires <= Date.now()) return undefined;
+  return entry.value as T;
+}
+
+export function readStaleMapResult<T>(namespace: object, key: string): T | undefined {
+  const entries = namespaces.get(namespace);
+  const entry = entries?.get(key);
+  if (!entries || !entry) return undefined;
+  entries.delete(key);
   entries.set(key, entry);
   return entry.value as T;
 }

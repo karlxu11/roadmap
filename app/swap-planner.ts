@@ -5,8 +5,44 @@ export type SwapSettings = { rangeKm: number; start: number; reserve: number; af
 export const defaultSwapSettings: SwapSettings = { rangeKm: 400, start: 90, reserve: 15, afterSwap: 90, minutes: 10 };
 
 const SEARCH_RADIUS = 30_000;
+// Detour verification allows 15 km per station on average, so a dot more
+// than ~12 km off-route almost never survives it. Keep such dots out of the
+// DP (which is O(n^2)) unless a leg has nothing closer, so sparse areas
+// keep their previous behaviour.
+const MAX_CANDIDATE_OFFSET = 12_000;
 const MAX_AVERAGE_DETOUR = 15_000;
 const MAX_ATTEMPTS = 8;
+// Match/route lookups are independent; run them concurrently but cap the
+// burst so Amap rate limits are not tripped.
+const REQUEST_CONCURRENCY = 6;
+// Excluded stations are remembered by name plus a nearby point, not by an
+// exact coordinate string: the NIO layer rounds to ~100 m and coordinates
+// jitter between refreshes. 150 m absorbs that jitter without also
+// excluding the opposite side of a service area (~300 m+ away).
+const EXCLUDED_POINT_RADIUS = 150;
+const EXCLUDED_NAME_RADIUS = 1_000;
+
+export type ExcludedSwap = { name?: string; point: RoutePoint; station?: RoutePoint };
+
+async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await fn(items[index], index);
+    }
+  }));
+  return results;
+}
+
+function normalizeExcluded(excluded: (ExcludedSwap | string)[]): ExcludedSwap[] {
+  return excluded.map(entry => {
+    if (typeof entry !== "string") return entry;
+    const [lng, lat] = entry.split(",").map(Number);
+    return { point: [lng, lat] as RoutePoint };
+  }).filter(entry => entry.point.every(Number.isFinite));
+}
 
 export type SwapLeg = { distance: number; duration: number; path?: RoutePoint[] };
 type Sources = {
@@ -52,7 +88,23 @@ function candidatesAlongRoute(points: RoutePoint[], legs: SwapLeg[], stops: Swap
     }
     position += distance;
   }
-  return candidates.sort((a, b) => a.position - b.position);
+  // The same dot can be projected repeatedly (duplicate layer entries, or a
+  // route that passes it twice on one leg). Keep the closest projection.
+  const deduped = new Map<string, Candidate>();
+  for (const candidate of candidates) {
+    const key = `${candidate.after}:${candidate.point[0]},${candidate.point[1]}`;
+    const kept = deduped.get(key);
+    if (!kept || candidate.offset < kept.offset) deduped.set(key, candidate);
+  }
+  const unique = [...deduped.values()];
+  const near = unique.filter(c => c.offset <= MAX_CANDIDATE_OFFSET);
+  const legsWithNear = new Set(near.map(c => c.after));
+  // Legs with nothing near keep their closest few dots as a fallback.
+  const fallback = unique
+    .filter(c => c.offset > MAX_CANDIDATE_OFFSET && !legsWithNear.has(c.after))
+    .sort((a, b) => a.offset - b.offset)
+    .filter((c, i, all) => all.slice(0, i).filter(other => other.after === c.after).length < 3);
+  return [...near, ...fallback].sort((a, b) => a.position - b.position);
 }
 
 // A swap resets available range. At each station we need only the best prefix
@@ -104,11 +156,11 @@ async function compareSides(stops: SwapStation[], candidates: Candidate[], addit
     const from = prev?.after === current.after ? prev.station : stops[current.after];
     const to = next?.after === current.after ? next.station : stops[current.after + 1];
     const via = async (station: SwapStation) => {
-      const inbound = await sources.route(from, station);
-      const outbound = await sources.route(station, to);
+      const [inbound, outbound] = await Promise.all([sources.route(from, station), sources.route(station, to)]);
       return inbound.distance + outbound.distance;
     };
-    if (await via(alternative) < await via(current.station)) {
+    const [alternativeDistance, currentDistance] = await Promise.all([via(alternative), via(current.station)]);
+    if (alternativeDistance < currentDistance) {
       additions[i] = { station: alternative, after: current.after, point: other.point };
     }
   }
@@ -123,13 +175,29 @@ async function verifySection(
   const arrivals: Arrival[] = [];
   let driven = 0, distance = 0, distanceChange = 0, timeChange = additions.length * settings.minutes * 60;
   let charge = initial;
+  // Every sub-leg is independent of the charge bookkeeping, so fetch them
+  // concurrently up front and then walk them in order.
+  const subLegs = new Map<string, SwapLeg>();
+  const requests: { key: string; from: SwapStation; to: SwapStation }[] = [];
   for (let i = begin; i < end; i++) {
     const inserts = additions.filter(a => a.after === i);
-    let from = stops[i], legDistance = 0;
+    let from = stops[i];
+    inserts.forEach((addition, index) => {
+      requests.push({ key: `${i}:${index}`, from, to: addition.station });
+      from = addition.station;
+    });
+    if (inserts.length) requests.push({ key: `${i}:${inserts.length}`, from, to: stops[i + 1] });
+  }
+  await mapLimit(requests, REQUEST_CONCURRENCY, async ({ key, from, to }) => {
+    subLegs.set(key, await sources.route(from, to));
+  });
+  for (let i = begin; i < end; i++) {
+    const inserts = additions.filter(a => a.after === i);
+    let legDistance = 0;
     timeChange -= base[i].duration;
-    for (const addition of [...inserts, undefined]) {
+    for (const [index, addition] of [...inserts, undefined].entries()) {
       const to = addition?.station ?? stops[i + 1];
-      const leg = inserts.length ? await sources.route(from, to) : base[i];
+      const leg = inserts.length ? subLegs.get(`${i}:${index}`)! : base[i];
       legDistance += leg.distance;
       driven += leg.distance;
       timeChange += leg.duration;
@@ -139,11 +207,13 @@ async function verifySection(
         return { rejected };
       }
       if (addition || i + 1 === end) {
-        arrivals.push({ station: to, distance: driven, percent: charge - driven / metresPerPercent, addition });
+        const percent = charge - driven / metresPerPercent;
+        arrivals.push({ station: to, distance: driven, percent, addition });
         driven = 0;
-        charge = settings.afterSwap;
+        // Swapping never lowers the battery: arriving above the after-swap
+        // level keeps the higher charge for the next stretch.
+        charge = Math.max(percent, settings.afterSwap);
       }
-      from = to;
     }
     const detour = legDistance - base[i].distance;
     if (inserts.length && detour > MAX_AVERAGE_DETOUR * inserts.length) {
@@ -159,26 +229,30 @@ async function verifySection(
   return { additions, arrivals, distance, distanceChange, timeChange };
 }
 
-export async function planSwaps(stops: SwapStation[], settings: SwapSettings, sources: Sources, excluded: string[] = []): Promise<SwapPlan> {
+export async function planSwaps(
+  stops: SwapStation[], settings: SwapSettings, sources: Sources, excluded: (ExcludedSwap | string)[] = [],
+): Promise<SwapPlan> {
   const issue = validateSwapSettings(settings);
   if (issue) throw new Error(issue);
   if (stops.length < 2) throw new Error("请先添加出发点和目的地。");
   const metresPerPercent = settings.rangeKm * 10;
   const swapRange = (settings.afterSwap - settings.reserve) * metresPerPercent;
-  const base: SwapLeg[] = [];
-  for (let i = 1; i < stops.length; i++) base.push(await sources.route(stops[i - 1], stops[i]));
+  const skipped = normalizeExcluded(excluded);
+  const base = await mapLimit(stops.slice(1), REQUEST_CONCURRENCY,
+    (_, i) => sources.route(stops[i], stops[i + 1]));
   const plan: SwapPlan = { additions: [], arrivals: [], distance: 0, distanceChange: 0, timeChange: 0 };
   let points: RoutePoint[] | undefined;
   let begin = 0;
+  let initial = settings.start;
   // Partition at existing swaps only. Ordinary stops never reset the battery.
   for (let end = 1; end < stops.length; end++) {
     if (end !== stops.length - 1 && !isNioSwap(stops[end].name)) continue;
-    const initial = begin === 0 ? settings.start : settings.afterSwap;
     const firstRange = (initial - settings.reserve) * metresPerPercent;
     const distance = base.slice(begin, end).reduce((sum, leg) => sum + leg.distance, 0);
     let candidates: Candidate[] = [];
     if (distance > firstRange) {
-      points ??= (await sources.points()).filter(p => !excluded.includes(p.join(",")));
+      points ??= (await sources.points())
+        .filter(p => !skipped.some(entry => haversineDistance(p, entry.point) <= EXCLUDED_POINT_RADIUS));
       candidates = candidatesAlongRoute(points, base, stops, begin, end);
     }
     let verified = false;
@@ -187,11 +261,22 @@ export async function planSwaps(stops: SwapStation[], settings: SwapSettings, so
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       const selected = propose(candidates, distance, firstRange, swapRange);
       if (!selected) break;
+      const stations = await mapLimit(selected, REQUEST_CONCURRENCY,
+        candidate => sources.match(candidate.point));
       const additions: SwapAddition[] = [];
       let rejected: RoutePoint | undefined;
-      for (const candidate of selected) {
-        const station = await sources.match(candidate.point);
-        if (!station || !isNioSwap(station.name)) {
+      for (const [index, candidate] of selected.entries()) {
+        const station = stations[index];
+        // A named exclusion also catches the same station when its layer
+        // dot has drifted beyond the point radius above.
+        // Name alone is not enough: both sides of a service area can share
+        // it. Compare the matched station's own coordinates when known.
+        const skippedStation = station && skipped.some(entry => entry.name
+          && entry.name === station.name
+          && (entry.station
+            ? haversineDistance([station.lng, station.lat], entry.station) <= EXCLUDED_POINT_RADIUS
+            : haversineDistance(candidate.point, entry.point) <= EXCLUDED_NAME_RADIUS));
+        if (!station || !isNioSwap(station.name) || skippedStation) {
           rejected = candidate.point;
           break;
         }
@@ -216,6 +301,9 @@ export async function planSwaps(stops: SwapStation[], settings: SwapSettings, so
     if (!verified) {
       throw new Error(`从「${stops[begin].name}」到「${stops[end].name}」约 ${Math.round(distance / 1000)} 公里，未找到既能保持预留电量、又能将每站平均绕行控制在 ${MAX_AVERAGE_DETOUR / 1000} 公里内的方案。请在蔚来 App 核对站点，或安排途中充电。`);
     }
+    // Arriving at an existing swap above the after-swap level keeps the
+    // higher charge into the next section instead of being reset down.
+    initial = Math.max(plan.arrivals.at(-1)?.percent ?? settings.afterSwap, settings.afterSwap);
     begin = end;
   }
   return plan;

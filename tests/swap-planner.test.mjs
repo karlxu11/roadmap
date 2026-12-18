@@ -98,3 +98,61 @@ test("merging a new planning-enabled book leaves existing roadbooks opt-out", ()
   assert.deepEqual(legacy, old);
   assert.equal(created.nioSwapPlanning, true);
 });
+
+test("arriving above the after-swap level never lowers the charge", async () => {
+  // Existing swap 20 km in: arrival 95% with afterSwap 90. The remaining
+  // 320 km exactly fits 95% down to the 15% reserve; resetting to 90%
+  // would demand another station (and there are no candidate dots).
+  const stops = [stop(100), stop(100.2, "蔚来换电站"), stop(103.4)];
+  const result = await planSwaps(stops, { ...settings, start: 100 }, data());
+  assert.deepEqual(result.additions, []);
+  assert.deepEqual(result.arrivals.map(a => a.percent), [95, 15]);
+});
+
+test("station matching runs concurrently with a bounded burst", async () => {
+  const sources = data([101.5, 103, 104.5, 106]);
+  let active = 0, peak = 0;
+  const match = sources.match;
+  sources.match = async point => {
+    active += 1;
+    peak = Math.max(peak, active);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    active -= 1;
+    return match(point);
+  };
+  const result = await planSwaps([stop(100), stop(107.5)], settings, sources);
+  assert.ok(result.additions.length >= 2);
+  assert.ok(peak > 1 && peak <= 6, `peak concurrency ${peak}`);
+});
+
+test("far-off-route dots are slimmed unless a leg has nothing closer", async () => {
+  const far = [102.5, 30.2]; // ~22 km off the synthetic road
+  const near = [102.6, 30];
+  const sources = data();
+  sources.points = async () => [far, near];
+  sources.match = async ([lng, lat]) => lat === 30 ? null : stop(lng, "蔚来换电站远");
+  // The near dot is unmatched; the far dot was slimmed out, so no plan.
+  await assert.rejects(planSwaps([stop(100), stop(105)], settings, sources), /未找到/);
+  // With only the far dot on the leg it stays as a fallback candidate.
+  sources.points = async () => [far];
+  sources.route = async (from, to) => {
+    const distance = Math.round(Math.hypot(to.lng - from.lng, (to.lat - from.lat) * 1.15) * 100_000);
+    return { distance, duration: distance / 20, path: [[from.lng, from.lat], [to.lng, to.lat]] };
+  };
+  const plan = await planSwaps([stop(100), stop(105)], settings, sources);
+  assert.equal(plan.additions[0].station.name, "蔚来换电站远");
+});
+
+test("exclusions survive coordinate jitter and match by station name", async () => {
+  const stops = [stop(100), stop(105)];
+  const sources = data([102.5, 102.503]);
+  sources.match = async ([lng]) => stop(lng, "蔚来换电站(服务区)");
+  // Excluded point jittered ~96 m from the layer dot still excludes it.
+  const jittered = await planSwaps(stops, settings, sources,
+    [{ name: "蔚来换电站(服务区)", point: [102.501, 30], station: [102.5, 30] }]);
+  assert.equal(jittered.additions[0].station.lng, 102.503);
+  // Dot drifted ~480 m: point radius misses, name + neighbourhood catches.
+  const drifted = await planSwaps(stops, settings, data([102.5, 102.8]),
+    [{ name: "蔚来换电站102.5", point: [102.505, 30], station: [102.5, 30] }]);
+  assert.equal(drifted.additions[0].station.lng, 102.8);
+});

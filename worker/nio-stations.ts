@@ -1,6 +1,6 @@
 import { isNioSwap, type SwapStation } from "../app/nio.ts";
 import { haversineDistance, type RoutePoint } from "../app/route-projection.ts";
-import { readMapResult, storeMapResult } from "./map-cache.ts";
+import { readMapResult, readStaleMapResult, storeMapResult } from "./map-cache.ts";
 
 const resource = "h5_charge_map_power_swap_resource_cdn_link";
 const dictionary = "https://gateway-front-external.nio.com/moat/100119/pe/powermap/h5/charge-map/v2/configs/dictionary"
@@ -75,6 +75,15 @@ export async function nioStations(namespace: object, scope: string, location: st
     storeMapResult(namespace, cacheKey, result, ttl);
     return Response.json(result, { headers });
   } catch {
+    // Stale-if-error: an expired layer/match beats a 502. Station dots move
+    // rarely, and planning re-verifies names and routes before use. Short
+    // max-age so clients retry the refresh soon instead of pinning stale.
+    const stale = readStaleMapResult(namespace, cacheKey);
+    if (stale) {
+      return Response.json(stale, {
+        headers: { "Cache-Control": "private, max-age=60", Vary: "Cookie", "X-Nio-Cache": "STALE" },
+      });
+    }
     return failure(502, position ? "search_failed" : "nio_unavailable");
   }
 }

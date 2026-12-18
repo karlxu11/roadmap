@@ -76,3 +76,28 @@ test("AMap matches the nearest named swap station, rejects chargers and isolates
   assert.equal((await (await request("b")).json()).station, null);
   assert.equal(calls, 3);
 });
+
+test("expired station cache is served stale when the upstream fails", async t => {
+  const namespace = {};
+  let now = 1_000_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  let upstreamDown = false;
+  t.mock.method(globalThis, "fetch", async input => {
+    if (upstreamDown) throw new Error("network down");
+    return new URL(input).host === "gateway-front-external.nio.com"
+      ? config(url)
+      : Response.json([{ location: "114.565,24.445" }]);
+  });
+  const fresh = await nioStations(namespace, "", null, "");
+  assert.equal(fresh.status, 200);
+  assert.deepEqual(await fresh.json(), { points: [[114.565, 24.445]] });
+  // Past the 6-hour TTL with NIO unreachable: stale points, not a 502.
+  now += 7 * 60 * 60 * 1000;
+  upstreamDown = true;
+  const stale = await nioStations(namespace, "", null, "");
+  assert.equal(stale.status, 200);
+  assert.equal(stale.headers.get("x-nio-cache"), "STALE");
+  assert.deepEqual(await stale.json(), { points: [[114.565, 24.445]] });
+  // No cache at all still fails closed.
+  assert.equal((await nioStations({}, "", null, "")).status, 502);
+});

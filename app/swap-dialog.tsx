@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { isNioSwap, type SwapStation } from "./nio";
 import { legCacheKey, type CachedLeg } from "./prepare-share-routes";
-import { defaultSwapSettings, planSwaps, validateSwapSettings, type SwapPlan, type SwapSettings } from "./swap-planner";
+import { defaultSwapSettings, planSwaps, validateSwapSettings, type ExcludedSwap, type SwapPlan, type SwapSettings } from "./swap-planner";
 import type { RoutePoint } from "./route-projection";
 
 const fields = [
@@ -51,7 +51,7 @@ export function SwapDialog({ stops, day, storageKey, getRoute, onClose, onApply 
   const [plan, setPlan] = useState<SwapPlan | null>(null);
   const [progress, setProgress] = useState("");
   const [error, setError] = useState("");
-  const [excluded, setExcluded] = useState<string[]>([]);
+  const [excluded, setExcluded] = useState<ExcludedSwap[]>([]);
   const existing = stops.slice(1, -1).filter(s => isNioSwap(s.name)).length;
   const issue = validateSwapSettings(settings);
   const firstKm = settings.rangeKm * (settings.start - settings.reserve) / 100;
@@ -66,7 +66,7 @@ export function SwapDialog({ stops, day, storageKey, getRoute, onClose, onApply 
     };
   }, []);
 
-  async function calculate(skip: string[] = []) {
+  async function calculate(skip: ExcludedSwap[] = []) {
     if (issue || active.current) return;
     const controller = new AbortController();
     active.current = controller;
@@ -160,7 +160,7 @@ export function SwapDialog({ stops, day, storageKey, getRoute, onClose, onApply 
                   {addition && <small>{station.area}</small>}
                   <small>本段 {(distance / 1000).toFixed(1)} 公里 · 预计到达电量 <b>{Math.floor(percent)}%</b></small>
                 </div>
-                {addition && <button type="button" onClick={() => void calculate([...excluded, addition.point.join(",")])}>换一站</button>}
+                {addition && <button type="button" onClick={() => void calculate([...excluded, { name: addition.station.name, point: addition.point, station: [addition.station.lng, addition.station.lat] }])}>换一站</button>}
               </li>
             ))}
           </ol>
