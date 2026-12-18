@@ -997,3 +997,24 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   .swap-dialog .modal-actions button { min-width: 0; padding: 0 9px; font-size: 12px; }
 }
 @media print { .swap-dialog[open] { display: none; } }
+
+/* Swap options, diagnosis and extra settings */
+.swap-extra-fields { grid-template-columns: 1fr 1fr; margin-top: 0; }
+.swap-fields select { min-width: 0; width: 100%; border: 0; background: transparent; color: var(--ink); font: inherit; font-weight: 700; font-size: 15px; outline: none; }
+.swap-fields input[type="time"] { font-size: 15px; }
+.swap-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px; margin-top: 16px; }
+.swap-option { display: grid; gap: 3px; padding: 10px 12px; border: 1px solid #dfe5ec; border-radius: 10px; background: #fff; color: #5a687b; text-align: left; }
+.swap-option strong { color: #27344b; font-size: 14px; }
+.swap-option small { font-size: 12px; }
+.swap-option:hover { border-color: #7dc6ba; }
+.swap-option.active { border-color: var(--green); background: #effaf7; box-shadow: 0 0 0 2px #d9f2ec; }
+.swap-option.active strong { color: #106e61; }
+.swap-diagnosis { margin-top: 12px; padding: 12px; border: 1px solid #f0d6c2; border-radius: 10px; background: var(--warm); color: #7a4a2b; }
+.swap-diagnosis strong { color: #99481e; font-size: 15px; }
+.swap-diagnosis p { margin: 4px 0 0; font-size: 12px; }
+.swap-remedies { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.swap-remedies button { padding: 7px 12px; border: 1px solid #e5a486; border-radius: 999px; background: #fff; color: #99481e; font-size: 12px; font-weight: 700; }
+.swap-remedies button:hover:not(:disabled) { background: #fff0e3; border-color: var(--orange); }
+@media (max-width: 600px) {
+  .swap-options { grid-template-columns: 1fr; }
+}
